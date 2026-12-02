@@ -41,7 +41,7 @@ jobs:
     if: ${{ (github.event.pull_request && github.event.pull_request.head.repo.full_name == github.repository) || (github.event.comment && github.event.issue.pull_request && contains(github.event.comment.body, inputs.mention)) }}
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 45
-    # Forgejo takes this from the called workflow for its jobs, never from the caller.
+    # yaml-language-server-disable enable-openid-connect
     enable-openid-connect: true
 
     steps:
