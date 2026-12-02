@@ -64,6 +64,9 @@ CLEARED_RISKS_LIMIT = 7
 BADGED_TIERS = {"plus", "apex"}
 REVIEWED_STATES = {"success", "failure"}
 GITHUB_APP_MENTION = "@greptileai"
+TIERS = ("base", "plus", "apex")
+TIER_LABELS = {"review: plus": "plus", "review: apex": "apex"}
+LABEL_ADDED = "label_updated"
 REQUESTED_TIER_RE = re.compile(r"\b(apex|plus)\b", re.IGNORECASE)
 
 
@@ -300,6 +303,16 @@ def mention_pattern(mentions: list[str]) -> re.Pattern[str]:
     return re.compile(rf"(?<![\w@])(?:{names})(?![\w-])", re.IGNORECASE)
 
 
+def highest_tier(*tiers: str | None) -> str | None:
+    chosen = [tier for tier in tiers if tier in TIERS]
+    return max(chosen, key=TIERS.index) if chosen else None
+
+
+def label_effort(pr: dict) -> str | None:
+    names = [label.get("name") for label in pr.get("labels") or []]
+    return highest_tier(*(TIER_LABELS.get(name) for name in names))
+
+
 def requested_effort(text: str) -> str | None:
     tiers = {match.lower() for match in REQUESTED_TIER_RE.findall(text)}
     return "apex" if "apex" in tiers else "plus" if "plus" in tiers else None
@@ -345,21 +358,38 @@ def latest_status(forgejo: Forgejo, sha: str, context: str) -> str | None:
 class Reactions:
     forgejo: Forgejo
     path: str
+    bot: str
 
     @classmethod
     def for_review(
-        cls, forgejo: Forgejo, pr_number: int, request: ReviewRequest | None
+        cls, forgejo: Forgejo, settings: Settings, request: ReviewRequest | None
     ) -> "Reactions":
         if request is not None:
-            return cls(forgejo, f"/issues/comments/{request.comment_id}/reactions")
+            path = f"/issues/comments/{request.comment_id}/reactions"
         else:
-            return cls(forgejo, f"/issues/{pr_number}/reactions")
+            path = f"/issues/{settings.pr_number}/reactions"
+        return cls(forgejo, path, settings.bot_login)
 
-    def set(self, method: str, content: str) -> None:
+    def has(self, content: str) -> bool:
+        return any(
+            reaction.get("content") == content
+            and (reaction.get("user") or {}).get("login") == self.bot
+            for reaction in self.forgejo.repo("GET", self.path) or []
+        )
+
+    def add(self, content: str) -> None:
         try:
-            self.forgejo.repo(method, self.path, body={"content": content})
+            if not self.has(content):
+                self.forgejo.repo("POST", self.path, body={"content": content})
         except ForgejoError as error:
             log("warning", f"Reacting with {content} failed: {error}")
+
+    def remove(self, content: str) -> None:
+        try:
+            if self.has(content):
+                self.forgejo.repo("DELETE", self.path, body={"content": content})
+        except ForgejoError as error:
+            log("warning", f"Removing the {content} reaction failed: {error}")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -839,6 +869,9 @@ def decide(forgejo: Forgejo, settings: Settings) -> Decision | None:
         request = review_request(forgejo, event, settings.bot_login, settings.mention)
         if request is None:
             return None
+    added_label = (event.get("label") or {}).get("name")
+    if event.get("action") == LABEL_ADDED and added_label not in TIER_LABELS:
+        return None
     pr = forgejo.repo("GET", f"/pulls/{settings.pr_number}")
     if reason := skip_reason(pr, settings.repository, request is not None):
         log("notice", f"Not reviewing: {reason}")
@@ -856,6 +889,8 @@ def decide(forgejo: Forgejo, settings: Settings) -> Decision | None:
 
 def check(forgejo: Forgejo, settings: Settings) -> int:
     decision = decide(forgejo, settings)
+    if decision is not None:
+        Reactions.for_review(forgejo, settings, decision.request).add("eyes")
     with open(os.environ["GITHUB_OUTPUT"], "a") as file:
         file.write(f"review={'true' if decision is not None else 'false'}\n")
     return 0
@@ -880,16 +915,15 @@ def review(forgejo: Forgejo, settings: Settings) -> int:
             "fix the bot-login input",
         )
         return 1
-    reactions = Reactions.for_review(forgejo, settings.pr_number, decision.request)
-    reactions.set("POST", "eyes")
+    reactions = Reactions.for_review(forgejo, settings, decision.request)
     try:
         if review_and_publish(forgejo, settings, options, decision, status):
-            reactions.set("POST", "+1")
+            reactions.add("+1")
     except Exception:
         status.set("error", "The review job failed, see the CI run")
         raise
     finally:
-        reactions.set("DELETE", "eyes")
+        reactions.remove("eyes")
     return 0
 
 
@@ -903,7 +937,9 @@ def review_and_publish(
     pr, request = decision.pr, decision.request
     base = prepare_git(pr, options)
     instructions = build_instructions(request, pr, options.include_pr_context)
-    effort = request.effort if request is not None else None
+    effort = highest_tier(
+        label_effort(pr), request.effort if request is not None else None
+    )
     result = run_review(options, base, instructions, effort)
     if isinstance(result, Unavailable):
         log("warning", result.reason)

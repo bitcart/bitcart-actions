@@ -43,7 +43,7 @@ defaults:
 jobs:
   run:
     name: run
-    if: ${{ (github.event.pull_request && github.event.pull_request.head.repo.full_name == github.repository) || (github.event.comment && github.event.issue.pull_request && contains(github.event.comment.body, inputs.mention)) }}
+    if: ${{ (github.event.pull_request && github.event.pull_request.head.repo.full_name == github.repository && (github.event.action != 'label_updated' || startsWith(github.event.label.name, 'review:'))) || (github.event.comment && github.event.issue.pull_request && contains(github.event.comment.body, inputs.mention)) }}
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 45
 
