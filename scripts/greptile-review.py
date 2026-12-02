@@ -62,6 +62,7 @@ APPROVAL_CONFIDENCE = 5
 GREPTILE_API_URL = "https://api.greptile.com"
 CLEARED_RISKS_LIMIT = 7
 BADGED_TIERS = {"plus", "apex"}
+REQUESTED_TIER_RE = re.compile(r"\b(apex|plus)\b", re.IGNORECASE)
 
 
 class ForgejoError(Exception):
@@ -165,6 +166,7 @@ class ReviewSettings:
 class ReviewRequest:
     author: str
     text: str
+    effort: str | None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -288,8 +290,16 @@ def skip_reason(pr: dict, repository: str, requested: bool) -> str | None:
         return None
 
 
-def mention_pattern(mention: str) -> re.Pattern[str]:
-    return re.compile(rf"(?<![\w@]){re.escape(mention)}\b", re.IGNORECASE)
+def mention_pattern(mentions: list[str]) -> re.Pattern[str]:
+    names = "|".join(
+        re.escape(name) for name in sorted(mentions, key=len, reverse=True)
+    )
+    return re.compile(rf"(?<![\w@])(?:{names})(?![\w-])", re.IGNORECASE)
+
+
+def requested_effort(text: str) -> str | None:
+    tiers = {match.lower() for match in REQUESTED_TIER_RE.findall(text)}
+    return "apex" if "apex" in tiers else "plus" if "plus" in tiers else None
 
 
 def review_request(
@@ -298,7 +308,7 @@ def review_request(
     comment = event.get("comment") or {}
     author = (comment.get("user") or {}).get("login", "")
     body = comment.get("body") or ""
-    pattern = mention_pattern(mention)
+    pattern = mention_pattern([mention, f"@{bot}"])
     if author == bot or not pattern.search(body):
         return None
     elif author not in {user["login"] for user in forgejo.repo("GET", "/assignees")}:
@@ -308,7 +318,8 @@ def review_request(
         )
         return None
     else:
-        return ReviewRequest(author=author, text=pattern.sub("", body).strip())
+        text = pattern.sub("", body).strip()
+        return ReviewRequest(author=author, text=text, effort=requested_effort(text))
 
 
 def latest_status(forgejo: Forgejo, sha: str, context: str) -> str | None:
@@ -409,9 +420,11 @@ def last_error(result: subprocess.CompletedProcess[str]) -> str:
 
 
 def run_review(
-    options: ReviewSettings, base: str, instructions: str | None
+    options: ReviewSettings, base: str, instructions: str | None, effort: str | None
 ) -> dict | Unavailable:
     args = ["review", "--branch", base, "--json"]
+    if effort:
+        args.append(f"--{effort}")
     if instructions:
         args += ["--instructions", instructions]
     try:
@@ -564,7 +577,7 @@ def update_approval(
                 f"/pulls/{pr_number}/reviews",
                 body={
                     "event": "APPROVED",
-                    "body": "Greptile found no issues, confidence 5/5.",
+                    "body": "",
                     "commit_id": sha,
                 },
             )
@@ -846,9 +859,18 @@ def review_and_publish(
     pr, request = decision.pr, decision.request
     base = prepare_git(pr, options)
     instructions = build_instructions(request, pr, options.include_pr_context)
-    result = run_review(options, base, instructions)
+    effort = request.effort if request is not None else None
+    result = run_review(options, base, instructions, effort)
     if isinstance(result, Unavailable):
         log("warning", result.reason)
+        if request is not None:
+            forgejo.repo(
+                "POST",
+                f"/issues/{settings.pr_number}/comments",
+                body={
+                    "body": f"@{request.author} Greptile couldn't review: {result.reason}"
+                },
+            )
         try:
             approvals = bot_approvals(forgejo, settings.pr_number, settings.bot_login)
             withdraw_approvals(forgejo, settings.pr_number, approvals, status.sha)
