@@ -616,9 +616,10 @@ def decide(forgejo: Forgejo, settings: Settings) -> Decision | None:
     head = pr["head"]["sha"]
     if (
         request is None
+        and event.get("action") == "edited"
         and latest_status(forgejo, head, settings.status_context) == "success"
     ):
-        log("notice", f"{head} already has a completed Greptile review")
+        log("notice", f"Title or description edited, {head} is already reviewed")
         return None
     return Decision(pr=pr, request=request)
 
