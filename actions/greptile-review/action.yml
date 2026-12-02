@@ -15,6 +15,9 @@ inputs:
   pull-request:
     description: "Number of the pull request to review. The action checks it out only once the pull request and the requester pass its checks"
     required: true
+  comment-id:
+    description: "ID of the comment that requested the review. Without it, a requesting comment is read from the triggering event"
+    default: ""
   mirror-url:
     description: "Git URL of the GitHub mirror connected to Greptile"
     required: true
@@ -52,13 +55,14 @@ runs:
         REPOSITORY: ${{ github.repository }}
         PR_NUMBER: ${{ inputs.pull-request }}
         EVENT_PATH: ${{ github.event_path }}
+        COMMENT_ID: ${{ inputs.comment-id }}
         FORGEJO_TOKEN: ${{ inputs.forgejo-token }}
         BOT_LOGIN: ${{ inputs.bot-login }}
         MENTION: ${{ inputs.mention }}
         STATUS_CONTEXT: ${{ inputs.status-context }}
-        SCRIPT: ${{ github.action_path }}/../../scripts/greptile-review.py
+        TOOL_PATH: ${{ github.action_path }}/../..
       shell: bash
-      run: uv run --no-config --script "$SCRIPT" check
+      run: uvx --no-config --from "bitcart-actions[greptile] @ $TOOL_PATH" greptile-review check
 
     - name: Check out pull request
       if: steps.check.outputs.review == 'true'
@@ -82,6 +86,7 @@ runs:
         REPOSITORY: ${{ github.repository }}
         PR_NUMBER: ${{ inputs.pull-request }}
         EVENT_PATH: ${{ github.event_path }}
+        COMMENT_ID: ${{ inputs.comment-id }}
         FORGEJO_TOKEN: ${{ inputs.forgejo-token }}
         BOT_LOGIN: ${{ inputs.bot-login }}
         MENTION: ${{ inputs.mention }}
@@ -94,6 +99,6 @@ runs:
         RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_number }}
         REVIEW_TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
         INCLUDE_PR_CONTEXT: ${{ inputs.include-pr-context }}
-        SCRIPT: ${{ github.action_path }}/../../scripts/greptile-review.py
+        TOOL_PATH: ${{ github.action_path }}/../..
       shell: bash
-      run: uv run --no-config --script "$SCRIPT" review
+      run: uvx --no-config --from "bitcart-actions[greptile] @ $TOOL_PATH" greptile-review review

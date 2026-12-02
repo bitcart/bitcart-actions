@@ -7,6 +7,14 @@ on:
         description: "Audience of the review bot's Authorized Integration, whose ID token posts the review as the bot"
         type: string
         required: true
+      pull-request:
+        description: "Number of the pull request to review, for dispatched runs. Defaults to the triggering pull request or comment"
+        type: string
+        default: ""
+      comment-id:
+        description: "ID of the comment that requested the review, for dispatched runs"
+        type: string
+        default: ""
       bot-login:
         description: "Login of the review bot that owns the Authorized Integration"
         type: string
@@ -43,7 +51,7 @@ defaults:
 jobs:
   run:
     name: run
-    if: ${{ (github.event.pull_request && github.event.pull_request.head.repo.full_name == github.repository && (github.event.action != 'label_updated' || startsWith(github.event.label.name, 'review:'))) || (github.event.comment && github.event.issue.pull_request && contains(github.event.comment.body, inputs.mention)) }}
+    if: ${{ inputs.pull-request != '' || (github.event.pull_request && github.event.pull_request.head.repo.full_name == github.repository) || (github.event.comment && github.event.issue.pull_request && contains(github.event.comment.body, inputs.mention)) }}
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 45
 
@@ -71,6 +79,7 @@ jobs:
           greptile-api-key: ${{ secrets.greptile-api-key }}
           forgejo-token: ${{ steps.forgejo-token.outputs.token }}
           bot-login: ${{ inputs.bot-login }}
-          pull-request: ${{ github.event.pull_request.number || github.event.issue.number }}
+          pull-request: ${{ inputs.pull-request || github.event.pull_request.number || github.event.issue.number }}
+          comment-id: ${{ inputs.comment-id }}
           mirror-url: ${{ inputs.mirror-url || format('https://github.com/{0}.git', github.repository) }}
           mention: ${{ inputs.mention }}

@@ -109,6 +109,8 @@ ISSUE_CONCURRENCY = {
     "group": "${{ github.workflow_ref }}-${{ github.event.issue.number }}",
     "cancel-in-progress": False,
 }
+DISPATCHED_PULL_REQUEST_INPUT = "pull-request"
+DISPATCHED_REQUEST_INPUT = "comment-id"
 SERIAL_CONCURRENCY = {
     "group": "${{ github.workflow_ref }}",
     "cancel-in-progress": False,
@@ -621,6 +623,16 @@ def publishes_versions(workflow: dict) -> bool:
     )
 
 
+def dispatch_inputs(workflow: object) -> set[str]:
+    on = (
+        workflow.get(True) or workflow.get("on") or {}
+        if isinstance(workflow, dict)
+        else {}
+    )
+    dispatch = on.get("workflow_dispatch") if isinstance(on, dict) else None
+    return set((dispatch or {}).get("inputs") or {})
+
+
 def expected_concurrency(workflow: object, path: str) -> dict[str, object] | None:
     on = triggers(workflow)
     if not on or "workflow_call" in on:
@@ -629,6 +641,12 @@ def expected_concurrency(workflow: object, path: str) -> dict[str, object] | Non
         return PULL_REQUEST_CONCURRENCY
     if on <= ISSUE_TRIGGERS:
         return ISSUE_CONCURRENCY
+    inputs = dispatch_inputs(workflow)
+    if on == {"workflow_dispatch"} and DISPATCHED_PULL_REQUEST_INPUT in inputs:
+        return {
+            "group": f"${{{{ github.workflow_ref }}}}-${{{{ inputs.{DISPATCHED_PULL_REQUEST_INPUT} }}}}",
+            "cancel-in-progress": DISPATCHED_REQUEST_INPUT not in inputs,
+        }
     if Path(path).parent.parent.name == ".github" and publishes_versions(workflow):
         return QUEUED_CONCURRENCY
     return SERIAL_CONCURRENCY
