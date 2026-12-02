@@ -22,7 +22,7 @@ Environment, both commands:
 
 Environment, review only:
     WORKSPACE              - the pull request checkout
-    GREPTILE_API_KEY       - Greptile API key, read by the CLI
+    GREPTILE_API_KEY       - Greptile API key, for the CLI and the review details
     GREPTILE_VERSION       - exact CLI version, run with pnpm dlx
     MIRROR_URL             - Git URL of the mirror connected to Greptile
     RUN_URL                - link for the commit status
@@ -59,6 +59,9 @@ EXIT_INVALID_INVOCATION = 2
 EXIT_NOT_ENABLED = 6
 CONFIG_TIMEOUT_SECONDS = 120
 APPROVAL_CONFIDENCE = 5
+GREPTILE_API_URL = "https://api.greptile.com"
+CLEARED_RISKS_LIMIT = 7
+BADGED_TIERS = {"plus", "apex"}
 
 
 class ForgejoError(Exception):
@@ -434,6 +437,49 @@ def run_review(
         )
 
 
+def latest_run_id(options: ReviewSettings, sha: str) -> str | None:
+    try:
+        result = run_cli(options, ["review", "show", "--json"], CONFIG_TIMEOUT_SECONDS)
+        groups = json.loads(result.stdout) if result.returncode == 0 else []
+    except (subprocess.TimeoutExpired, json.JSONDecodeError):
+        return None
+    runs = [
+        run
+        for group in groups
+        if group.get("headSha") == sha
+        for run in group.get("reviews") or []
+        if run.get("status") == "COMPLETED"
+    ]
+    return (
+        max(runs, key=lambda run: run.get("createdAt") or "")["runId"] if runs else None
+    )
+
+
+def review_details(options: ReviewSettings, sha: str) -> dict:
+    run_id = latest_run_id(options, sha)
+    if run_id is None:
+        log("warning", "Couldn't find the review run, posting without its details")
+        return {}
+    request = urllib.request.Request(
+        f"{GREPTILE_API_URL}/v1/headless-review/{urllib.parse.quote(run_id)}",
+        headers={
+            "Authorization": f"Bearer {os.environ['GREPTILE_API_KEY']}",
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            run = json.loads(response.read())
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
+        log("warning", f"Fetching the review details failed: {error}")
+        return {}
+    details = run.get("output") or {}
+    print(
+        f"Review details received: {sorted(key for key, value in details.items() if value)}"
+    )
+    return details
+
+
 def load_review_config(options: ReviewSettings) -> dict | None:
     try:
         result = run_cli(options, ["config", "--json"], CONFIG_TIMEOUT_SECONDS)
@@ -618,8 +664,35 @@ def collapsible(title: str, body: str, expanded: bool = True) -> list[str]:
     ]
 
 
+def table_cell(text: str) -> str:
+    return " ".join(text.split()).replace("|", "\\|")
+
+
+def render_details(details: dict, findings: list[Finding]) -> list[str]:
+    lines: list[str] = []
+    if code := ((details.get("diagram") or {}).get("code") or "").strip():
+        fence = code_fence(code)
+        lines += collapsible("Diagram", f"{fence}mermaid\n{code}\n{fence}")
+    cleared = (details.get("proofOfWork") or {}).get("cleared_risks") or []
+    if cleared and not findings:
+        checked = "\n".join(
+            f"- **{risk.get('name', '').strip()}**: {risk.get('description', '').strip()}"
+            for risk in cleared[:CLEARED_RISKS_LIMIT]
+        )
+        lines += collapsible("What we checked", checked, expanded=False)
+    if files := details.get("fileAnalyses") or []:
+        rows = "\n".join(
+            f"| `{table_cell(file.get('path', ''))}` | {table_cell(file.get('summary', ''))} |"
+            for file in files
+        )
+        table = f"| Filename | Overview |\n| --- | --- |\n{rows}"
+        lines += collapsible("Important Files Changed", table, expanded=False)
+    return lines
+
+
 def render_summary(
     review: dict,
+    details: dict,
     findings: list[Finding],
     links: dict[str, str],
     unplaced: list[Finding],
@@ -634,11 +707,18 @@ def render_summary(
         if confidence is not None
         else "Greptile review"
     )
-    lines += [f"## {heading}", ""]
+    tier = str(review.get("effort") or "").lower()
+    badge = f" <sup>{tier.upper()}</sup>" if tier in BADGED_TIERS else ""
+    lines += [f"## {heading}{badge}", ""]
     if request is not None:
         lines += [f"Requested by @{request.author}.", ""]
-    verdict, _, reasoning = (
-        (review.get("confidenceReasoning") or "").strip().partition("\n\n")
+    first, _, rest = (review.get("confidenceReasoning") or "").strip().partition("\n\n")
+    assessment = (
+        (details.get("structuredConfidenceReasoning") or {}).get("safetyAssessment")
+        or ""
+    ).strip()
+    verdict, reasoning = (
+        (assessment, f"{first}\n\n{rest}") if assessment else (first, rest)
     )
     if verdict:
         lines += [verdict, ""]
@@ -656,6 +736,7 @@ def render_summary(
         lines += ["No findings.", ""]
     if summary := (review.get("summary") or "").strip():
         lines += collapsible("Summary", summary)
+    lines += render_details(details, findings)
     if reasoning.strip():
         lines += collapsible("Confidence reasoning", reasoning.strip(), expanded=False)
     if security := (review.get("securitySummary") or "").strip():
@@ -787,6 +868,7 @@ def review_and_publish(
     existing = find_summary(forgejo, settings.pr_number, bot)
     summary = render_summary(
         result,
+        review_details(options, status.sha),
         findings,
         links,
         unplaced,
