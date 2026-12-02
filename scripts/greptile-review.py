@@ -63,6 +63,7 @@ GREPTILE_API_URL = "https://api.greptile.com"
 CLEARED_RISKS_LIMIT = 7
 BADGED_TIERS = {"plus", "apex"}
 REVIEWED_STATES = {"success", "failure"}
+GITHUB_APP_MENTION = "@greptileai"
 REQUESTED_TIER_RE = re.compile(r"\b(apex|plus)\b", re.IGNORECASE)
 
 
@@ -168,6 +169,7 @@ class ReviewRequest:
     author: str
     text: str
     effort: str | None
+    comment_id: int
 
 
 @dataclasses.dataclass(frozen=True)
@@ -309,7 +311,7 @@ def review_request(
     comment = event.get("comment") or {}
     author = (comment.get("user") or {}).get("login", "")
     body = comment.get("body") or ""
-    pattern = mention_pattern([mention, f"@{bot}"])
+    pattern = mention_pattern([mention, GITHUB_APP_MENTION, f"@{bot}"])
     if author == bot or not pattern.search(body):
         return None
     elif author not in {user["login"] for user in forgejo.repo("GET", "/assignees")}:
@@ -320,7 +322,12 @@ def review_request(
         return None
     else:
         text = pattern.sub("", body).strip()
-        return ReviewRequest(author=author, text=text, effort=requested_effort(text))
+        return ReviewRequest(
+            author=author,
+            text=text,
+            effort=requested_effort(text),
+            comment_id=comment["id"],
+        )
 
 
 def latest_status(forgejo: Forgejo, sha: str, context: str) -> str | None:
@@ -332,6 +339,27 @@ def latest_status(forgejo: Forgejo, sha: str, context: str) -> str | None:
     return (
         max(statuses, key=lambda status: status["id"])["status"] if statuses else None
     )
+
+
+@dataclasses.dataclass(frozen=True)
+class Reactions:
+    forgejo: Forgejo
+    path: str
+
+    @classmethod
+    def for_review(
+        cls, forgejo: Forgejo, pr_number: int, request: ReviewRequest | None
+    ) -> "Reactions":
+        if request is not None:
+            return cls(forgejo, f"/issues/comments/{request.comment_id}/reactions")
+        else:
+            return cls(forgejo, f"/issues/{pr_number}/reactions")
+
+    def set(self, method: str, content: str) -> None:
+        try:
+            self.forgejo.repo(method, self.path, body={"content": content})
+        except ForgejoError as error:
+            log("warning", f"Reacting with {content} failed: {error}")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -852,11 +880,16 @@ def review(forgejo: Forgejo, settings: Settings) -> int:
             "fix the bot-login input",
         )
         return 1
+    reactions = Reactions.for_review(forgejo, settings.pr_number, decision.request)
+    reactions.set("POST", "eyes")
     try:
-        review_and_publish(forgejo, settings, options, decision, status)
+        if review_and_publish(forgejo, settings, options, decision, status):
+            reactions.set("POST", "+1")
     except Exception:
         status.set("error", "The review job failed, see the CI run")
         raise
+    finally:
+        reactions.set("DELETE", "eyes")
     return 0
 
 
@@ -866,7 +899,7 @@ def review_and_publish(
     options: ReviewSettings,
     decision: Decision,
     status: StatusReporter,
-) -> None:
+) -> bool:
     pr, request = decision.pr, decision.request
     base = prepare_git(pr, options)
     instructions = build_instructions(request, pr, options.include_pr_context)
@@ -888,7 +921,7 @@ def review_and_publish(
         except ForgejoError as error:
             log("warning", f"Withdrawing Greptile's old approvals failed: {error}")
         status.set("skipped", result.reason)
-        return
+        return False
     findings = number_repeats(
         [Finding.from_json(comment) for comment in result.get("comments") or []]
     )
@@ -930,6 +963,7 @@ def review_and_publish(
             f"{tier} · {plural(len(files), 'file')} reviewed, "
             f"{plural(added, 'comment')} added",
         )
+    return True
 
 
 COMMANDS = {"check": check, "review": review}
