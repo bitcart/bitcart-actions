@@ -25,7 +25,7 @@ Environment, review only:
     GREPTILE_API_KEY       - Greptile API key, read by the CLI
     GREPTILE_VERSION       - exact CLI version, run with pnpm dlx
     MIRROR_URL             - Git URL of the mirror connected to Greptile
-    RUN_URL                - link for the commit status and the summary
+    RUN_URL                - link for the commit status
     REVIEW_TIMEOUT_MINUTES - how long to wait for the CLI
     INCLUDE_PR_CONTEXT     - "true" to send the pull request title and description
 """
@@ -43,9 +43,13 @@ import urllib.request
 from collections import Counter
 
 SUMMARY_MARKER = "<!-- greptile-review:summary -->"
+REVIEW_COUNT_MARKER = "<!-- greptile-review:count={} -->"
+REVIEW_COUNT_RE = re.compile(r"<!-- greptile-review:count=(\d+) -->")
+TITLE_RE = re.compile(r"^\*\*(.+?)\*\*")
 FINDING_MARKER = "<!-- greptile-review:finding={} -->"
 FINDING_MARKER_RE = re.compile(r"<!-- greptile-review:finding=([0-9a-f]{16}) -->")
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+SUBJECT_LIMIT = 40
 INSTRUCTIONS_LIMIT = 2000
 STATUS_DESCRIPTION_LIMIT = 140
 MIRROR_REMOTE = "greptile-mirror"
@@ -63,6 +67,7 @@ class ForgejoError(Exception):
 class Forgejo:
     def __init__(self, url: str, repository: str, token: str):
         self.api = f"{url.rstrip('/')}/api/v1"
+        self.web = f"{url.rstrip('/')}/{repository}"
         self.repository = repository
         self.token = token
 
@@ -202,6 +207,13 @@ class Finding:
         path, side, text = self.text_key
         key = f"{path}\n{side}\n{self.occurrence}\n{text}"
         return hashlib.sha256(key.encode()).hexdigest()[:16]
+
+    @property
+    def title(self) -> str:
+        if match := TITLE_RE.match(self.body):
+            return match.group(1)
+        else:
+            return self.body.splitlines()[0] if self.body else self.location
 
     @property
     def location(self) -> str:
@@ -417,8 +429,8 @@ def run_review(
         )
 
 
-def posted_fingerprints(forgejo: Forgejo, pr_number: int, bot: str) -> set[str]:
-    fingerprints: set[str] = set()
+def comment_links(forgejo: Forgejo, pr_number: int, bot: str) -> dict[str, str]:
+    links: dict[str, str] = {}
     for review in forgejo.paginate(f"/pulls/{pr_number}/reviews"):
         if (review.get("user") or {}).get("login") != bot:
             continue
@@ -426,8 +438,9 @@ def posted_fingerprints(forgejo: Forgejo, pr_number: int, bot: str) -> set[str]:
             "GET", f"/pulls/{pr_number}/reviews/{review['id']}/comments"
         )
         for comment in comments:
-            fingerprints.update(FINDING_MARKER_RE.findall(comment.get("body") or ""))
-    return fingerprints
+            for fingerprint in FINDING_MARKER_RE.findall(comment.get("body") or ""):
+                links[fingerprint] = comment.get("html_url") or ""
+    return links
 
 
 def post_review(
@@ -475,57 +488,95 @@ def plural(count: int, noun: str) -> str:
     return f"{count} {noun}{'' if count == 1 else 's'}"
 
 
+@dataclasses.dataclass(frozen=True)
+class Commit:
+    sha: str
+    subject: str
+    url: str
+
+
+def head_commit(forgejo: Forgejo, options: ReviewSettings, sha: str) -> Commit:
+    subject = git(options.workspace, "log", "-1", "--format=%s", sha)
+    subject = re.sub(r'(["\[\]])', r"\\\1", subject)
+    if len(subject) > SUBJECT_LIMIT:
+        subject = subject[:SUBJECT_LIMIT].rstrip() + " ..."
+    return Commit(sha=sha, subject=subject, url=f"{forgejo.web}/commit/{sha}")
+
+
+def changed_file_count(options: ReviewSettings, base: str) -> int:
+    names = git(
+        options.workspace, "diff", "--name-only", f"{MIRROR_REMOTE}/{base}...HEAD"
+    )
+    return len(names.splitlines())
+
+
+def collapsible(title: str, body: str, expanded: bool = True) -> list[str]:
+    return [
+        f"<details{' open' if expanded else ''}><summary><h3>{title}</h3></summary>",
+        "",
+        body,
+        "",
+        "</details>",
+        "",
+    ]
+
+
 def render_summary(
     review: dict,
     findings: list[Finding],
-    new: list[Finding],
+    links: dict[str, str],
     unplaced: list[Finding],
-    base: str,
-    sha: str,
+    commit: Commit,
     request: ReviewRequest | None,
-    options: ReviewSettings,
+    count: int,
 ) -> str:
-    lines = [SUMMARY_MARKER, "## Greptile review", ""]
+    lines = [SUMMARY_MARKER, REVIEW_COUNT_MARKER.format(count), ""]
+    confidence = review.get("confidence")
+    heading = (
+        f"Confidence Score: {confidence}/5"
+        if confidence is not None
+        else "Greptile review"
+    )
+    lines += [f"## {heading}", ""]
     if request is not None:
         lines += [f"Requested by @{request.author}.", ""]
-    if summary := (review.get("summary") or "").strip():
-        lines += [summary, ""]
-    if review.get("confidence") is not None:
-        reasoning = (review.get("confidenceReasoning") or "").strip()
-        lines += [f"### Confidence: {review['confidence']}/5", "", reasoning, ""]
-    if security := (review.get("securitySummary") or "").strip():
-        lines += ["### Security", "", security, ""]
-    lines += ["### Findings", ""]
-    if not findings:
-        lines += ["No findings.", ""]
+    verdict, _, reasoning = (
+        (review.get("confidenceReasoning") or "").strip().partition("\n\n")
+    )
+    if verdict:
+        lines += [verdict, ""]
+    lines += ["## Findings", ""]
+    if findings:
+        for number, finding in enumerate(findings, 1):
+            link = links.get(finding.fingerprint)
+            target = f" [▶]({link})" if link else ""
+            security = " · security" if finding.security else ""
+            lines.append(
+                f"{number}. **{finding.severity}**{security} · **{finding.title}**{target}"
+            )
+        lines.append("")
     else:
-        severities = sorted({finding.severity for finding in findings})
-        counts = ", ".join(
-            f"{sum(f.severity == s for f in findings)} {s}" for s in severities
-        )
-        inline = len(new) - len(unplaced)
-        earlier = len(findings) - len(new)
-        lines += [
-            (
-                f"{plural(len(findings), 'finding')} ({counts}): {inline} new inline "
-                f"on this commit, {earlier} already raised earlier."
-            ),
-            "",
-        ]
+        lines += ["No findings.", ""]
+    if summary := (review.get("summary") or "").strip():
+        lines += collapsible("Summary", summary)
+    if reasoning.strip():
+        lines += collapsible("Confidence reasoning", reasoning.strip(), expanded=False)
+    if security := (review.get("securitySummary") or "").strip():
+        lines += collapsible("Security", security)
     if unplaced:
-        lines += ["#### Outside the diff", ""]
-        for finding in unplaced:
-            lines += [f"`{finding.location}`", "", finding.render(), ""]
+        outside = "\n\n".join(
+            f"`{finding.location}`\n\n{finding.render()}" for finding in unplaced
+        )
+        lines += collapsible("Comments Outside Diff", outside)
     lines.append(
-        f"<sub>Reviewed {sha[:10]} against `{base}` with Greptile CLI "
-        f"{options.cli_version} · [CI run]({options.run_url})</sub>"
+        f'<sub>Reviews ({count}) · Last reviewed commit: ["{commit.subject}"]({commit.url})</sub>'
     )
     return "\n".join(lines)
 
 
-def upsert_summary(forgejo: Forgejo, pr_number: int, bot: str, body: str) -> None:
+def find_summary(forgejo: Forgejo, pr_number: int, bot: str) -> dict | None:
     comments = forgejo.repo("GET", f"/issues/{pr_number}/comments")
-    existing = next(
+    return next(
         (
             comment
             for comment in comments
@@ -534,16 +585,20 @@ def upsert_summary(forgejo: Forgejo, pr_number: int, bot: str, body: str) -> Non
         ),
         None,
     )
+
+
+def previous_review_count(summary: dict | None) -> int:
+    match = REVIEW_COUNT_RE.search((summary or {}).get("body") or "")
+    return int(match.group(1)) if match else 0
+
+
+def write_summary(
+    forgejo: Forgejo, pr_number: int, existing: dict | None, body: str
+) -> None:
     if existing is not None:
         forgejo.repo("PATCH", f"/issues/comments/{existing['id']}", body={"body": body})
     else:
         forgejo.repo("POST", f"/issues/{pr_number}/comments", body={"body": body})
-
-
-def status_description(review: dict, findings: list[Finding]) -> str:
-    confidence = review.get("confidence")
-    found = plural(len(findings), "finding") if findings else "No findings"
-    return f"{found}, confidence {confidence}/5" if confidence is not None else found
 
 
 def decide(forgejo: Forgejo, settings: Settings) -> Decision | None:
@@ -621,15 +676,28 @@ def review_and_publish(
         [Finding.from_json(comment) for comment in result.get("comments") or []]
     )
     bot = settings.bot_login
-    existing = posted_fingerprints(forgejo, settings.pr_number, bot)
-    new = [finding for finding in findings if finding.fingerprint not in existing]
+    links = comment_links(forgejo, settings.pr_number, bot)
+    new = [finding for finding in findings if finding.fingerprint not in links]
     unplaced = post_inline(forgejo, settings.pr_number, status.sha, new)
+    if len(new) > len(unplaced):
+        links = comment_links(forgejo, settings.pr_number, bot)
+    existing = find_summary(forgejo, settings.pr_number, bot)
     summary = render_summary(
-        result, findings, new, unplaced, base, status.sha, request, options
+        result,
+        findings,
+        links,
+        unplaced,
+        head_commit(forgejo, options, status.sha),
+        request,
+        previous_review_count(existing) + 1,
     )
     print(summary)
-    upsert_summary(forgejo, settings.pr_number, bot, summary)
-    status.set("success", status_description(result, findings))
+    write_summary(forgejo, settings.pr_number, existing, summary)
+    files = changed_file_count(options, base)
+    added = len(new) - len(unplaced)
+    status.set(
+        "success", f"{plural(files, 'file')} reviewed, {plural(added, 'comment')} added"
+    )
 
 
 COMMANDS = {"check": check, "review": review}
