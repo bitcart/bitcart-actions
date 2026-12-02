@@ -18,6 +18,9 @@ inputs:
   ignore-empty-workdir:
     description: "Suppress warning when the working directory is empty."
     default: "false"
+  working-directory:
+    description: "Directory where uv looks for project files such as pyproject.toml and creates the activated .venv"
+    default: ${{ github.workspace }}
 
 runs:
   using: composite
@@ -43,6 +46,7 @@ runs:
         cache-dependency-glob: ${{ inputs.cache-dependency-glob }}
         enable-cache: ${{ inputs.enable-cache }}
         ignore-empty-workdir: ${{ inputs.ignore-empty-workdir }}
+        working-directory: ${{ inputs.working-directory }}
         activate-environment: true
         add-problem-matchers: false
         prune-cache: true

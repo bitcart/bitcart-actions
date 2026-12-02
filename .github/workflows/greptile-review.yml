@@ -1,0 +1,71 @@
+name: Greptile Review
+
+on:
+  workflow_call:
+    inputs:
+      forgejo-audience:
+        description: "Audience of the review bot's Authorized Integration, whose ID token posts the review as the bot"
+        type: string
+        required: true
+      bot-login:
+        description: "Login of the review bot that owns the Authorized Integration"
+        type: string
+        default: "greptile-bot"
+      mirror-url:
+        description: "Git URL of the GitHub mirror connected to Greptile. Defaults to the repository of the same name on github.com"
+        type: string
+        default: ""
+      mention:
+        description: "Mention that requests a review from a pull request comment"
+        type: string
+        default: "@greptile"
+      runs-on:
+        description: "Runner label to run the job on"
+        type: string
+        default: "ubuntu-latest"
+    secrets:
+      greptile-api-key:
+        description: "API key of the Greptile organization the mirror is connected to"
+        required: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  run:
+    name: run
+    if: ${{ (github.event.pull_request && github.event.pull_request.head.repo.full_name == github.repository) || (github.event.comment && github.event.issue.pull_request && contains(github.event.comment.body, inputs.mention)) }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 45
+
+    steps:
+      - name: Get Forgejo token
+        id: forgejo-token
+        env:
+          AUDIENCE: ${{ inputs.forgejo-audience }}
+        run: |
+          if [[ -z $AUDIENCE ]]; then
+            echo "::error::Pass forgejo-audience: the Audience of the review bot's Authorized Integration"
+            exit 1
+          fi
+          if [[ -z ${ACTIONS_ID_TOKEN_REQUEST_URL:-} ]]; then
+            echo "::error::No ID token available: set enable-openid-connect: true on the calling job"
+            exit 1
+          fi
+          token=$(curl -sS --fail-with-body -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUDIENCE" | jq -er .value)
+          echo "::add-mask::$token"
+          echo "token=$token" >> "$GITHUB_OUTPUT"
+
+      - name: Review pull request
+        uses: bitcart/bitcart-actions/actions/greptile-review@master
+        with:
+          greptile-api-key: ${{ secrets.greptile-api-key }}
+          forgejo-token: ${{ steps.forgejo-token.outputs.token }}
+          bot-login: ${{ inputs.bot-login }}
+          pull-request: ${{ github.event.pull_request.number || github.event.issue.number }}
+          mirror-url: ${{ inputs.mirror-url || format('https://github.com/{0}.git', github.repository) }}
+          mention: ${{ inputs.mention }}

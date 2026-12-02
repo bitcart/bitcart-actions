@@ -1,0 +1,99 @@
+name: Greptile Review
+
+description: "Review a Forgejo pull request with the Greptile CLI, then post its summary, inline comments and a commit status"
+
+inputs:
+  greptile-api-key:
+    description: "API key of the Greptile organization the mirror is connected to"
+    required: true
+  forgejo-token:
+    description: "Token of the bot that posts the review: write access to the repository, with the write:issue and write:repository scopes"
+    required: true
+  bot-login:
+    description: "Login of the bot that owns forgejo-token"
+    required: true
+  pull-request:
+    description: "Number of the pull request to review. The action checks it out only once the pull request and the requester pass its checks"
+    required: true
+  mirror-url:
+    description: "Git URL of the GitHub mirror connected to Greptile"
+    required: true
+  mention:
+    description: "Mention that requests a review from a pull request comment"
+    default: "@greptile"
+  status-context:
+    description: "Context of the commit status"
+    default: "greptile"
+  timeout-minutes:
+    description: "How long to wait for Greptile before reporting the review as skipped"
+    default: "20"
+  include-pr-context:
+    description: "Whether to send the pull request title and description as review context"
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    # Nothing reads the workspace until the check has confirmed, through the API alone, a pull
+    # request from this repository and a requester with write access. Only then are its files
+    # checked out and read by setup-node and pnpm, with the token and the Greptile key in reach.
+    - name: Set up Python
+      uses: bitcart/bitcart-actions/actions/setup-python@master
+      with:
+        enable-cache: "false"
+        ignore-empty-workdir: "true"
+        working-directory: ${{ runner.temp }}
+
+    - name: Check pull request
+      id: check
+      working-directory: ${{ runner.temp }}
+      env:
+        FORGEJO_URL: ${{ github.server_url }}
+        REPOSITORY: ${{ github.repository }}
+        PR_NUMBER: ${{ inputs.pull-request }}
+        EVENT_PATH: ${{ github.event_path }}
+        FORGEJO_TOKEN: ${{ inputs.forgejo-token }}
+        BOT_LOGIN: ${{ inputs.bot-login }}
+        MENTION: ${{ inputs.mention }}
+        STATUS_CONTEXT: ${{ inputs.status-context }}
+        SCRIPT: ${{ github.action_path }}/../../scripts/greptile-review.py
+      shell: bash
+      run: uv run --no-config --script "$SCRIPT" check
+
+    - name: Check out pull request
+      if: steps.check.outputs.review == 'true'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: refs/pull/${{ inputs.pull-request }}/head
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Set up Node.js
+      if: steps.check.outputs.review == 'true'
+      uses: bitcart/bitcart-actions/actions/setup-node@master
+      with:
+        install: "false"
+
+    - name: Review pull request
+      if: steps.check.outputs.review == 'true'
+      working-directory: ${{ runner.temp }}
+      env:
+        FORGEJO_URL: ${{ github.server_url }}
+        REPOSITORY: ${{ github.repository }}
+        PR_NUMBER: ${{ inputs.pull-request }}
+        EVENT_PATH: ${{ github.event_path }}
+        FORGEJO_TOKEN: ${{ inputs.forgejo-token }}
+        BOT_LOGIN: ${{ inputs.bot-login }}
+        MENTION: ${{ inputs.mention }}
+        STATUS_CONTEXT: ${{ inputs.status-context }}
+        WORKSPACE: ${{ github.workspace }}
+        GREPTILE_API_KEY: ${{ inputs.greptile-api-key }}
+        # renovate: datasource=npm depName=greptile
+        GREPTILE_VERSION: "3.8.0"
+        MIRROR_URL: ${{ inputs.mirror-url }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_number }}
+        REVIEW_TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+        INCLUDE_PR_CONTEXT: ${{ inputs.include-pr-context }}
+        SCRIPT: ${{ github.action_path }}/../../scripts/greptile-review.py
+      shell: bash
+      run: uv run --no-config --script "$SCRIPT" review

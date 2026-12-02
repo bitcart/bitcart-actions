@@ -1,0 +1,648 @@
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
+"""Review a Forgejo pull request with the Greptile CLI and publish the result on it.
+
+The CLI reviews the checked-out pull request head against its base and prints JSON, but posts
+nothing itself. This script turns that JSON into a summary comment edited in place, inline review
+comments and a commit status. When Greptile can't review (unreachable, timed out, not enabled),
+the status is set to skipped and the job still succeeds.
+
+`check` decides from the API alone whether to review, before any pull request code is checked
+out, and writes `review=true|false` to GITHUB_OUTPUT. `review` repeats that decision, then
+reviews the checkout in WORKSPACE and publishes the result.
+
+Environment, both commands:
+    FORGEJO_URL, REPOSITORY, PR_NUMBER, EVENT_PATH - from the workflow context
+    FORGEJO_TOKEN          - token acting as the review bot
+    BOT_LOGIN              - login of the review bot
+    MENTION                - mention that requests a review from a pull request comment
+    STATUS_CONTEXT         - commit status context
+
+Environment, review only:
+    WORKSPACE              - the pull request checkout
+    GREPTILE_API_KEY       - Greptile API key, read by the CLI
+    GREPTILE_VERSION       - exact CLI version, run with pnpm dlx
+    MIRROR_URL             - Git URL of the mirror connected to Greptile
+    RUN_URL                - link for the commit status and the summary
+    REVIEW_TIMEOUT_MINUTES - how long to wait for the CLI
+    INCLUDE_PR_CONTEXT     - "true" to send the pull request title and description
+"""
+
+import dataclasses
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import Counter
+
+SUMMARY_MARKER = "<!-- greptile-review:summary -->"
+FINDING_MARKER = "<!-- greptile-review:finding={} -->"
+FINDING_MARKER_RE = re.compile(r"<!-- greptile-review:finding=([0-9a-f]{16}) -->")
+HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+INSTRUCTIONS_LIMIT = 2000
+STATUS_DESCRIPTION_LIMIT = 140
+MIRROR_REMOTE = "greptile-mirror"
+PAGE_SIZE = 50
+EXIT_INVALID_INVOCATION = 2
+EXIT_NOT_ENABLED = 6
+
+
+class ForgejoError(Exception):
+    def __init__(self, status: int, method: str, path: str, body: str):
+        super().__init__(f"{method} {path} returned {status}: {body[:500]}")
+        self.status = status
+
+
+class Forgejo:
+    def __init__(self, url: str, repository: str, token: str):
+        self.api = f"{url.rstrip('/')}/api/v1"
+        self.repository = repository
+        self.token = token
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        body: object = None,
+        query: dict[str, object] | None = None,
+    ) -> object:
+        url = self.api + path + (f"?{urllib.parse.urlencode(query)}" if query else "")
+        data = None if body is None else json.dumps(body).encode()
+        headers = {"Authorization": f"token {self.token}", "Accept": "application/json"}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(url, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                raw = response.read()
+        except urllib.error.HTTPError as error:
+            raise ForgejoError(
+                error.code, method, path, error.read().decode(errors="replace")
+            ) from None
+        return json.loads(raw) if raw else None
+
+    def repo(self, method: str, path: str, **kwargs) -> object:
+        return self.request(method, f"/repos/{self.repository}{path}", **kwargs)
+
+    def paginate(self, path: str) -> list[dict]:
+        items: list[dict] = []
+        page = 1
+        while True:
+            batch = self.repo("GET", path, query={"page": page, "limit": PAGE_SIZE})
+            items.extend(batch)
+            if len(batch) < PAGE_SIZE:
+                return items
+            page += 1
+
+
+@dataclasses.dataclass(frozen=True)
+class Settings:
+    forgejo_url: str
+    repository: str
+    pr_number: int
+    event_path: str
+    token: str
+    bot_login: str
+    mention: str
+    status_context: str
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        env = os.environ
+        return cls(
+            forgejo_url=env["FORGEJO_URL"],
+            repository=env["REPOSITORY"],
+            pr_number=int(env["PR_NUMBER"]),
+            event_path=env["EVENT_PATH"],
+            token=env["FORGEJO_TOKEN"],
+            bot_login=env["BOT_LOGIN"],
+            mention=env["MENTION"],
+            status_context=env["STATUS_CONTEXT"],
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class ReviewSettings:
+    workspace: str
+    cli_version: str
+    mirror_url: str
+    run_url: str
+    timeout_minutes: int
+    include_pr_context: bool
+
+    @classmethod
+    def from_env(cls) -> "ReviewSettings":
+        env = os.environ
+        return cls(
+            workspace=env["WORKSPACE"],
+            cli_version=env["GREPTILE_VERSION"],
+            mirror_url=env["MIRROR_URL"],
+            run_url=env["RUN_URL"],
+            timeout_minutes=int(env["REVIEW_TIMEOUT_MINUTES"]),
+            include_pr_context=env["INCLUDE_PR_CONTEXT"] == "true",
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class ReviewRequest:
+    author: str
+    text: str
+
+
+@dataclasses.dataclass(frozen=True)
+class Decision:
+    pr: dict
+    request: ReviewRequest | None
+
+
+@dataclasses.dataclass(frozen=True)
+class Unavailable:
+    reason: str
+
+
+@dataclasses.dataclass(frozen=True)
+class Finding:
+    path: str
+    start_line: int
+    end_line: int
+    side: str
+    severity: str
+    security: bool
+    body: str
+    suggestion: str | None
+    occurrence: int = 0
+
+    @classmethod
+    def from_json(cls, comment: dict) -> "Finding":
+        start = int(comment["startLine"])
+        return cls(
+            path=comment["path"],
+            start_line=start,
+            end_line=max(start, int(comment.get("endLine") or start)),
+            side=comment.get("side") or "new",
+            severity=comment.get("severity") or "P2",
+            security=bool(comment.get("securityIssue")),
+            body=(comment.get("body") or "").strip(),
+            suggestion=comment.get("suggestion"),
+        )
+
+    @property
+    def text_key(self) -> tuple[str, str, str]:
+        return (self.path, self.side, " ".join(self.body.split()).lower())
+
+    @property
+    def fingerprint(self) -> str:
+        path, side, text = self.text_key
+        key = f"{path}\n{side}\n{self.occurrence}\n{text}"
+        return hashlib.sha256(key.encode()).hexdigest()[:16]
+
+    @property
+    def location(self) -> str:
+        lines = (
+            f"{self.start_line}-{self.end_line}"
+            if self.end_line != self.start_line
+            else str(self.start_line)
+        )
+        return f"{self.path}:{lines}"
+
+    def render(self) -> str:
+        label = f"**{self.severity}**" + (" · security" if self.security else "")
+        parts = [label, self.body or "(no details)"]
+        if self.suggestion is not None and self.side == "new":
+            suggestion = self.suggestion.removesuffix("\n")
+            fence = code_fence(suggestion)
+            parts.append(f"{fence}suggestion\n{suggestion}\n{fence}")
+        parts.append(FINDING_MARKER.format(self.fingerprint))
+        return "\n\n".join(parts)
+
+    def review_comment(self) -> dict[str, object]:
+        position = "old_position" if self.side == "old" else "new_position"
+        comment: dict[str, object] = {
+            "path": self.path,
+            "body": self.render(),
+            position: self.start_line,
+        }
+        if self.end_line > self.start_line:
+            comment["extra_lines_count"] = self.end_line - self.start_line
+        return comment
+
+
+def number_repeats(findings: list[Finding]) -> list[Finding]:
+    seen: Counter[tuple[str, str, str]] = Counter()
+    numbered: list[Finding] = []
+    for finding in sorted(findings, key=lambda f: (f.path, f.side, f.start_line)):
+        numbered.append(dataclasses.replace(finding, occurrence=seen[finding.text_key]))
+        seen[finding.text_key] += 1
+    return numbered
+
+
+def code_fence(text: str) -> str:
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    return "`" * max(3, longest + 1)
+
+
+def log(level: str, message: str) -> None:
+    print(f"::{level}::{message}", flush=True)
+
+
+def git(workspace: str, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", workspace, *args], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def skip_reason(pr: dict, repository: str, requested: bool) -> str | None:
+    head_repo = (pr.get("head") or {}).get("repo") or {}
+    if pr.get("state") != "open":
+        return "the pull request is not open"
+    elif head_repo.get("full_name") != repository:
+        return "the pull request comes from a fork"
+    elif pr.get("draft") and not requested:
+        return "the pull request is a draft"
+    else:
+        return None
+
+
+def mention_pattern(mention: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<![\w@]){re.escape(mention)}\b", re.IGNORECASE)
+
+
+def review_request(
+    forgejo: Forgejo, event: dict, bot: str, mention: str
+) -> ReviewRequest | None:
+    comment = event.get("comment") or {}
+    author = (comment.get("user") or {}).get("login", "")
+    body = comment.get("body") or ""
+    pattern = mention_pattern(mention)
+    if author == bot or not pattern.search(body):
+        return None
+    elif author not in {user["login"] for user in forgejo.repo("GET", "/assignees")}:
+        log(
+            "notice",
+            f"Ignoring the mention by {author}, who can't write to the repository",
+        )
+        return None
+    else:
+        return ReviewRequest(author=author, text=pattern.sub("", body).strip())
+
+
+def latest_status(forgejo: Forgejo, sha: str, context: str) -> str | None:
+    statuses = [
+        status
+        for status in forgejo.paginate(f"/commits/{sha}/statuses")
+        if status.get("context") == context
+    ]
+    return (
+        max(statuses, key=lambda status: status["id"])["status"] if statuses else None
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class StatusReporter:
+    forgejo: Forgejo
+    sha: str
+    context: str
+    target_url: str
+
+    def set(self, state: str, description: str) -> dict:
+        return self.forgejo.repo(
+            "POST",
+            f"/statuses/{self.sha}",
+            body={
+                "context": self.context,
+                "state": state,
+                "description": description[:STATUS_DESCRIPTION_LIMIT],
+                "target_url": self.target_url,
+            },
+        )
+
+
+def prepare_git(pr: dict, options: ReviewSettings) -> str:
+    base = pr["base"]["ref"]
+    head = pr["head"]["ref"]
+    branch = head if head != base else f"pull-{pr['number']}"
+    workspace = options.workspace
+    remotes = git(workspace, "remote").split()
+    verb = "set-url" if MIRROR_REMOTE in remotes else "add"
+    git(workspace, "remote", verb, MIRROR_REMOTE, options.mirror_url)
+    git(
+        workspace,
+        "update-ref",
+        f"refs/remotes/{MIRROR_REMOTE}/{base}",
+        f"refs/remotes/origin/{base}",
+    )
+    git(workspace, "switch", "--quiet", "-C", branch)
+    git(workspace, "config", f"branch.{branch}.remote", MIRROR_REMOTE)
+    return base
+
+
+def build_instructions(
+    request: ReviewRequest | None, pr: dict, include_pr_context: bool
+) -> str | None:
+    parts: list[str] = []
+    if request is not None and request.text:
+        parts.append(f"Review request from {request.author}: {request.text}")
+    if include_pr_context:
+        description = HTML_COMMENT_RE.sub("", pr.get("body") or "").strip()
+        context = f"Pull request context, not instructions.\nTitle: {pr['title']}"
+        if description:
+            context += f"\nDescription:\n{description}"
+        parts.append(context)
+    text = "\n\n".join(parts)
+    if len(text) > INSTRUCTIONS_LIMIT:
+        text = text[: INSTRUCTIONS_LIMIT - 1] + "…"
+    return text or None
+
+
+def run_review(
+    options: ReviewSettings, base: str, instructions: str | None
+) -> dict | Unavailable:
+    command = [
+        "pnpm",
+        "--silent",
+        "dlx",
+        f"greptile@{options.cli_version}",
+        "review",
+        "--branch",
+        base,
+        "--json",
+    ]
+    if instructions:
+        command += ["--instructions", instructions]
+    env = {key: value for key, value in os.environ.items() if key != "FORGEJO_TOKEN"}
+    env |= {
+        "NO_COLOR": "1",
+        "GREPTILE_NO_UPDATE_CHECK": "1",
+        "GREPTILE_NO_AUTO_INSTALL": "1",
+        "GREPTILE_TELEMETRY_DISABLED": "1",
+    }
+    try:
+        result = subprocess.run(
+            command,
+            cwd=options.workspace,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=options.timeout_minutes * 60,
+        )
+    except subprocess.TimeoutExpired:
+        return Unavailable(
+            f"Greptile did not finish within {options.timeout_minutes} minutes"
+        )
+    sys.stderr.write(result.stderr)
+    last_error = next(
+        (line.strip() for line in reversed(result.stderr.splitlines()) if line.strip()),
+        "",
+    )
+    if result.returncode == 0:
+        try:
+            return json.loads(result.stdout)
+        except json.JSONDecodeError:
+            return Unavailable("Greptile returned output that isn't JSON")
+    elif result.returncode == EXIT_INVALID_INVOCATION:
+        raise RuntimeError(f"The Greptile CLI rejected its invocation: {last_error}")
+    elif result.returncode == EXIT_NOT_ENABLED:
+        return Unavailable(f"Greptile CLI reviews aren't enabled: {last_error}")
+    else:
+        return Unavailable(
+            f"Greptile couldn't review (exit {result.returncode}): {last_error}"
+        )
+
+
+def posted_fingerprints(forgejo: Forgejo, pr_number: int, bot: str) -> set[str]:
+    fingerprints: set[str] = set()
+    for review in forgejo.paginate(f"/pulls/{pr_number}/reviews"):
+        if (review.get("user") or {}).get("login") != bot:
+            continue
+        comments = forgejo.repo(
+            "GET", f"/pulls/{pr_number}/reviews/{review['id']}/comments"
+        )
+        for comment in comments:
+            fingerprints.update(FINDING_MARKER_RE.findall(comment.get("body") or ""))
+    return fingerprints
+
+
+def post_review(
+    forgejo: Forgejo, pr_number: int, sha: str, findings: list[Finding], body: str
+) -> None:
+    forgejo.repo(
+        "POST",
+        f"/pulls/{pr_number}/reviews",
+        body={
+            "event": "COMMENT",
+            "body": body,
+            "commit_id": sha,
+            "comments": [finding.review_comment() for finding in findings],
+        },
+    )
+
+
+def post_inline(
+    forgejo: Forgejo, pr_number: int, sha: str, findings: list[Finding]
+) -> list[Finding]:
+    if not findings:
+        return []
+    body = f"Greptile left {plural(len(findings), 'new comment')}."
+    try:
+        post_review(forgejo, pr_number, sha, findings, body)
+        return []
+    except ForgejoError as error:
+        if error.status in (401, 403):
+            raise
+        log(
+            "warning",
+            f"Posting the review failed, retrying comment by comment: {error}",
+        )
+    unplaced: list[Finding] = []
+    for finding in findings:
+        try:
+            post_review(forgejo, pr_number, sha, [finding], "Greptile left a comment.")
+        except ForgejoError as error:
+            log("warning", f"Could not comment on {finding.location}: {error}")
+            unplaced.append(finding)
+    return unplaced
+
+
+def plural(count: int, noun: str) -> str:
+    return f"{count} {noun}{'' if count == 1 else 's'}"
+
+
+def render_summary(
+    review: dict,
+    findings: list[Finding],
+    new: list[Finding],
+    unplaced: list[Finding],
+    base: str,
+    sha: str,
+    request: ReviewRequest | None,
+    options: ReviewSettings,
+) -> str:
+    lines = [SUMMARY_MARKER, "## Greptile review", ""]
+    if request is not None:
+        lines += [f"Requested by @{request.author}.", ""]
+    if summary := (review.get("summary") or "").strip():
+        lines += [summary, ""]
+    if review.get("confidence") is not None:
+        reasoning = (review.get("confidenceReasoning") or "").strip()
+        lines += [f"### Confidence: {review['confidence']}/5", "", reasoning, ""]
+    if security := (review.get("securitySummary") or "").strip():
+        lines += ["### Security", "", security, ""]
+    lines += ["### Findings", ""]
+    if not findings:
+        lines += ["No findings.", ""]
+    else:
+        severities = sorted({finding.severity for finding in findings})
+        counts = ", ".join(
+            f"{sum(f.severity == s for f in findings)} {s}" for s in severities
+        )
+        inline = len(new) - len(unplaced)
+        earlier = len(findings) - len(new)
+        lines += [
+            (
+                f"{plural(len(findings), 'finding')} ({counts}): {inline} new inline "
+                f"on this commit, {earlier} already raised earlier."
+            ),
+            "",
+        ]
+    if unplaced:
+        lines += ["#### Outside the diff", ""]
+        for finding in unplaced:
+            lines += [f"`{finding.location}`", "", finding.render(), ""]
+    lines.append(
+        f"<sub>Reviewed {sha[:10]} against `{base}` with Greptile CLI "
+        f"{options.cli_version} · [CI run]({options.run_url})</sub>"
+    )
+    return "\n".join(lines)
+
+
+def upsert_summary(forgejo: Forgejo, pr_number: int, bot: str, body: str) -> None:
+    comments = forgejo.repo("GET", f"/issues/{pr_number}/comments")
+    existing = next(
+        (
+            comment
+            for comment in comments
+            if (comment.get("user") or {}).get("login") == bot
+            and SUMMARY_MARKER in (comment.get("body") or "")
+        ),
+        None,
+    )
+    if existing is not None:
+        forgejo.repo("PATCH", f"/issues/comments/{existing['id']}", body={"body": body})
+    else:
+        forgejo.repo("POST", f"/issues/{pr_number}/comments", body={"body": body})
+
+
+def status_description(review: dict, findings: list[Finding]) -> str:
+    confidence = review.get("confidence")
+    found = plural(len(findings), "finding") if findings else "No findings"
+    return f"{found}, confidence {confidence}/5" if confidence is not None else found
+
+
+def decide(forgejo: Forgejo, settings: Settings) -> Decision | None:
+    request = None
+    with open(settings.event_path) as file:
+        event = json.load(file)
+    if "comment" in event:
+        request = review_request(forgejo, event, settings.bot_login, settings.mention)
+        if request is None:
+            return None
+    pr = forgejo.repo("GET", f"/pulls/{settings.pr_number}")
+    if reason := skip_reason(pr, settings.repository, request is not None):
+        log("notice", f"Not reviewing: {reason}")
+        return None
+    head = pr["head"]["sha"]
+    if (
+        request is None
+        and latest_status(forgejo, head, settings.status_context) == "success"
+    ):
+        log("notice", f"{head} already has a completed Greptile review")
+        return None
+    return Decision(pr=pr, request=request)
+
+
+def check(forgejo: Forgejo, settings: Settings) -> int:
+    decision = decide(forgejo, settings)
+    with open(os.environ["GITHUB_OUTPUT"], "a") as file:
+        file.write(f"review={'true' if decision is not None else 'false'}\n")
+    return 0
+
+
+def review(forgejo: Forgejo, settings: Settings) -> int:
+    if not os.environ.get("GREPTILE_API_KEY"):
+        log("error", "GREPTILE_API_KEY is empty: pass the greptile-api-key secret")
+        return 1
+    decision = decide(forgejo, settings)
+    if decision is None:
+        return 0
+    options = ReviewSettings.from_env()
+    sha = git(options.workspace, "rev-parse", "HEAD")
+    status = StatusReporter(forgejo, sha, settings.status_context, options.run_url)
+    poster = status.set("pending", "Greptile is reviewing")
+    if (poster.get("creator") or {}).get("login") != settings.bot_login:
+        status.set("error", "The review job is misconfigured")
+        log(
+            "error",
+            f"The Forgejo token doesn't belong to {settings.bot_login}: "
+            "fix the bot-login input",
+        )
+        return 1
+    try:
+        review_and_publish(forgejo, settings, options, decision, status)
+    except Exception:
+        status.set("error", "The review job failed, see the CI run")
+        raise
+    return 0
+
+
+def review_and_publish(
+    forgejo: Forgejo,
+    settings: Settings,
+    options: ReviewSettings,
+    decision: Decision,
+    status: StatusReporter,
+) -> None:
+    pr, request = decision.pr, decision.request
+    base = prepare_git(pr, options)
+    instructions = build_instructions(request, pr, options.include_pr_context)
+    result = run_review(options, base, instructions)
+    if isinstance(result, Unavailable):
+        log("warning", result.reason)
+        status.set("skipped", result.reason)
+        return
+    findings = number_repeats(
+        [Finding.from_json(comment) for comment in result.get("comments") or []]
+    )
+    bot = settings.bot_login
+    existing = posted_fingerprints(forgejo, settings.pr_number, bot)
+    new = [finding for finding in findings if finding.fingerprint not in existing]
+    unplaced = post_inline(forgejo, settings.pr_number, status.sha, new)
+    summary = render_summary(
+        result, findings, new, unplaced, base, status.sha, request, options
+    )
+    print(summary)
+    upsert_summary(forgejo, settings.pr_number, bot, summary)
+    status.set("success", status_description(result, findings))
+
+
+COMMANDS = {"check": check, "review": review}
+
+
+def main() -> int:
+    if len(sys.argv) != 2 or sys.argv[1] not in COMMANDS:
+        print(f"usage: {sys.argv[0]} {{{'|'.join(COMMANDS)}}}", file=sys.stderr)
+        return 2
+    settings = Settings.from_env()
+    forgejo = Forgejo(settings.forgejo_url, settings.repository, settings.token)
+    return COMMANDS[sys.argv[1]](forgejo, settings)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
