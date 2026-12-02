@@ -41,6 +41,8 @@ jobs:
     if: ${{ (github.event.pull_request && github.event.pull_request.head.repo.full_name == github.repository) || (github.event.comment && github.event.issue.pull_request && contains(github.event.comment.body, inputs.mention)) }}
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 45
+    # Forgejo takes this from the called workflow for its jobs, never from the caller.
+    enable-openid-connect: true
 
     steps:
       - name: Get Forgejo token
@@ -53,7 +55,7 @@ jobs:
             exit 1
           fi
           if [[ -z ${ACTIONS_ID_TOKEN_REQUEST_URL:-} ]]; then
-            echo "::error::No ID token available: set enable-openid-connect: true on the calling job"
+            echo "::error::Forgejo provided no ID token request URL to this job"
             exit 1
           fi
           token=$(curl -sS --fail-with-body -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUDIENCE" | jq -er .value)
