@@ -62,6 +62,7 @@ APPROVAL_CONFIDENCE = 5
 GREPTILE_API_URL = "https://api.greptile.com"
 CLEARED_RISKS_LIMIT = 7
 BADGED_TIERS = {"plus", "apex"}
+REVIEWED_STATES = {"success", "failure"}
 REQUESTED_TIER_RE = re.compile(r"\b(apex|plus)\b", re.IGNORECASE)
 
 
@@ -544,6 +545,15 @@ def approval_blocker(
         return None
 
 
+def required_confidence(config: dict | None) -> int | None:
+    settings = (config or {}).get("settings") or {}
+    required = settings.get("requiredConfidenceScore")
+    if settings.get("statusCheck") is False or not isinstance(required, int):
+        return None
+    else:
+        return required
+
+
 def bot_approvals(forgejo: Forgejo, pr_number: int, bot: str) -> list[dict]:
     return [
         review
@@ -737,7 +747,8 @@ def render_summary(
         lines += [verdict, ""]
     lines += ["## Findings", ""]
     if findings:
-        for number, finding in enumerate(findings, 1):
+        ordered = sorted(findings, key=lambda f: (f.severity, f.path, f.start_line))
+        for number, finding in enumerate(ordered, 1):
             link = links.get(finding.fingerprint)
             target = f" [▶]({link})" if link else ""
             security = " · security" if finding.security else ""
@@ -808,7 +819,7 @@ def decide(forgejo: Forgejo, settings: Settings) -> Decision | None:
     if (
         request is None
         and event.get("action") == "edited"
-        and latest_status(forgejo, head, settings.status_context) == "success"
+        and latest_status(forgejo, head, settings.status_context) in REVIEWED_STATES
     ):
         log("notice", f"Title or description edited, {head} is already reviewed")
         return None
@@ -901,14 +912,24 @@ def review_and_publish(
     print(summary)
     write_summary(forgejo, settings.pr_number, existing, summary)
     files = changed_files(options, base)
-    blocker = approval_blocker(result, pr, files, load_review_config(options))
+    config = load_review_config(options)
+    blocker = approval_blocker(result, pr, files, config)
     update_approval(forgejo, settings.pr_number, bot, status.sha, blocker)
-    added = len(new) - len(unplaced)
-    tier = f"{str(result.get('effort') or 'base').capitalize()} review · "
-    status.set(
-        "success",
-        f"{tier}{plural(len(files), 'file')} reviewed, {plural(added, 'comment')} added",
-    )
+    tier = f"{str(result.get('effort') or 'base').capitalize()} review"
+    confidence = result.get("confidence")
+    required = required_confidence(config)
+    if required is not None and confidence is not None and confidence < required:
+        status.set(
+            "failure",
+            f"{tier}: Confidence {confidence}/5, below your required {required}/5",
+        )
+    else:
+        added = len(new) - len(unplaced)
+        status.set(
+            "success",
+            f"{tier} · {plural(len(files), 'file')} reviewed, "
+            f"{plural(added, 'comment')} added",
+        )
 
 
 COMMANDS = {"check": check, "review": review}
