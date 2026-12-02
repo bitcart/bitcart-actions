@@ -31,6 +31,7 @@ Environment, review only:
 """
 
 import dataclasses
+import fnmatch
 import hashlib
 import json
 import os
@@ -56,6 +57,8 @@ MIRROR_REMOTE = "greptile-mirror"
 PAGE_SIZE = 50
 EXIT_INVALID_INVOCATION = 2
 EXIT_NOT_ENABLED = 6
+CONFIG_TIMEOUT_SECONDS = 120
+APPROVAL_CONFIDENCE = 5
 
 
 class ForgejoError(Exception):
@@ -373,21 +376,10 @@ def build_instructions(
     return text or None
 
 
-def run_review(
-    options: ReviewSettings, base: str, instructions: str | None
-) -> dict | Unavailable:
-    command = [
-        "pnpm",
-        "--silent",
-        "dlx",
-        f"greptile@{options.cli_version}",
-        "review",
-        "--branch",
-        base,
-        "--json",
-    ]
-    if instructions:
-        command += ["--instructions", instructions]
+def run_cli(
+    options: ReviewSettings, args: list[str], timeout: int
+) -> subprocess.CompletedProcess[str]:
+    command = ["pnpm", "--silent", "dlx", f"greptile@{options.cli_version}", *args]
     env = {key: value for key, value in os.environ.items() if key != "FORGEJO_TOKEN"}
     env |= {
         "NO_COLOR": "1",
@@ -395,38 +387,143 @@ def run_review(
         "GREPTILE_NO_AUTO_INSTALL": "1",
         "GREPTILE_TELEMETRY_DISABLED": "1",
     }
+    result = subprocess.run(
+        command,
+        cwd=options.workspace,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout,
+    )
+    sys.stderr.write(result.stderr)
+    return result
+
+
+def last_error(result: subprocess.CompletedProcess[str]) -> str:
+    lines = (line.strip() for line in reversed(result.stderr.splitlines()))
+    return next((line for line in lines if line), "")
+
+
+def run_review(
+    options: ReviewSettings, base: str, instructions: str | None
+) -> dict | Unavailable:
+    args = ["review", "--branch", base, "--json"]
+    if instructions:
+        args += ["--instructions", instructions]
     try:
-        result = subprocess.run(
-            command,
-            cwd=options.workspace,
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=options.timeout_minutes * 60,
-        )
+        result = run_cli(options, args, options.timeout_minutes * 60)
     except subprocess.TimeoutExpired:
         return Unavailable(
             f"Greptile did not finish within {options.timeout_minutes} minutes"
         )
-    sys.stderr.write(result.stderr)
-    last_error = next(
-        (line.strip() for line in reversed(result.stderr.splitlines()) if line.strip()),
-        "",
-    )
     if result.returncode == 0:
         try:
             return json.loads(result.stdout)
         except json.JSONDecodeError:
             return Unavailable("Greptile returned output that isn't JSON")
     elif result.returncode == EXIT_INVALID_INVOCATION:
-        raise RuntimeError(f"The Greptile CLI rejected its invocation: {last_error}")
+        raise RuntimeError(
+            f"The Greptile CLI rejected its invocation: {last_error(result)}"
+        )
     elif result.returncode == EXIT_NOT_ENABLED:
-        return Unavailable(f"Greptile CLI reviews aren't enabled: {last_error}")
+        return Unavailable(f"Greptile CLI reviews aren't enabled: {last_error(result)}")
     else:
         return Unavailable(
-            f"Greptile couldn't review (exit {result.returncode}): {last_error}"
+            f"Greptile couldn't review (exit {result.returncode}): {last_error(result)}"
         )
+
+
+def load_review_config(options: ReviewSettings) -> dict | None:
+    try:
+        result = run_cli(options, ["config", "--json"], CONFIG_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        log("warning", "Reading the Greptile config timed out")
+        return None
+    if result.returncode != 0:
+        log("warning", f"Reading the Greptile config failed: {last_error(result)}")
+        return None
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError:
+        log("warning", "The Greptile config isn't JSON")
+        return None
+
+
+def changes_greptile_config(path: str) -> bool:
+    return (
+        path.startswith(".greptile/")
+        or path == "greptile.json"
+        or "/.greptile/" in path
+    )
+
+
+def approval_blocker(
+    result: dict, pr: dict, files: list[str], config: dict | None
+) -> str | None:
+    settings = (config or {}).get("settings") or {}
+    auto_approve = settings.get("autoApprove") or {}
+    include_paths = auto_approve.get("includePaths") or []
+    if config is None:
+        return "the Greptile config couldn't be read"
+    elif not auto_approve.get("enabled"):
+        return "auto-approve is off"
+    elif result.get("confidence") != APPROVAL_CONFIDENCE or result.get("comments"):
+        return "the review isn't a clean 5/5"
+    elif pr.get("draft") and not settings.get("autoApproveDrafts"):
+        return "the pull request is a draft"
+    elif (auto_approve.get("riskCeiling") or "critical") != "critical":
+        return "a risk cap is set, and the CLI doesn't report risk levels"
+    elif any(changes_greptile_config(path) for path in files):
+        return "the pull request changes Greptile's config"
+    elif include_paths and not all(
+        any(fnmatch.fnmatchcase(path, pattern) for pattern in include_paths)
+        for path in files
+    ):
+        return "files outside includePaths changed"
+    else:
+        return None
+
+
+def bot_approvals(forgejo: Forgejo, pr_number: int, bot: str) -> list[dict]:
+    return [
+        review
+        for review in forgejo.paginate(f"/pulls/{pr_number}/reviews")
+        if (review.get("user") or {}).get("login") == bot
+        and review.get("state") == "APPROVED"
+    ]
+
+
+def withdraw_approvals(
+    forgejo: Forgejo, pr_number: int, approvals: list[dict], keep_sha: str | None
+) -> None:
+    for review in approvals:
+        if review.get("commit_id") != keep_sha:
+            forgejo.repo("DELETE", f"/pulls/{pr_number}/reviews/{review['id']}")
+
+
+def update_approval(
+    forgejo: Forgejo, pr_number: int, bot: str, sha: str, blocker: str | None
+) -> None:
+    try:
+        approvals = bot_approvals(forgejo, pr_number, bot)
+        withdraw_approvals(
+            forgejo, pr_number, approvals, sha if blocker is None else None
+        )
+        if blocker is not None:
+            log("notice", f"Not auto-approving: {blocker}")
+        elif not any(review.get("commit_id") == sha for review in approvals):
+            forgejo.repo(
+                "POST",
+                f"/pulls/{pr_number}/reviews",
+                body={
+                    "event": "APPROVED",
+                    "body": "Greptile found no issues, confidence 5/5.",
+                    "commit_id": sha,
+                },
+            )
+    except ForgejoError as error:
+        log("warning", f"Updating Greptile's approval failed: {error}")
 
 
 def comment_links(forgejo: Forgejo, pr_number: int, bot: str) -> dict[str, str]:
@@ -503,11 +600,11 @@ def head_commit(forgejo: Forgejo, options: ReviewSettings, sha: str) -> Commit:
     return Commit(sha=sha, subject=subject, url=f"{forgejo.web}/commit/{sha}")
 
 
-def changed_file_count(options: ReviewSettings, base: str) -> int:
+def changed_files(options: ReviewSettings, base: str) -> list[str]:
     names = git(
         options.workspace, "diff", "--name-only", f"{MIRROR_REMOTE}/{base}...HEAD"
     )
-    return len(names.splitlines())
+    return names.splitlines()
 
 
 def collapsible(title: str, body: str, expanded: bool = True) -> list[str]:
@@ -671,6 +768,11 @@ def review_and_publish(
     result = run_review(options, base, instructions)
     if isinstance(result, Unavailable):
         log("warning", result.reason)
+        try:
+            approvals = bot_approvals(forgejo, settings.pr_number, settings.bot_login)
+            withdraw_approvals(forgejo, settings.pr_number, approvals, status.sha)
+        except ForgejoError as error:
+            log("warning", f"Withdrawing Greptile's old approvals failed: {error}")
         status.set("skipped", result.reason)
         return
     findings = number_repeats(
@@ -694,10 +796,14 @@ def review_and_publish(
     )
     print(summary)
     write_summary(forgejo, settings.pr_number, existing, summary)
-    files = changed_file_count(options, base)
+    files = changed_files(options, base)
+    blocker = approval_blocker(result, pr, files, load_review_config(options))
+    update_approval(forgejo, settings.pr_number, bot, status.sha, blocker)
     added = len(new) - len(unplaced)
+    tier = f"{str(result.get('effort') or 'base').capitalize()} review · "
     status.set(
-        "success", f"{plural(files, 'file')} reviewed, {plural(added, 'comment')} added"
+        "success",
+        f"{tier}{plural(len(files), 'file')} reviewed, {plural(added, 'comment')} added",
     )
 
 

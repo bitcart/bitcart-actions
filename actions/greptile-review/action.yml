@@ -22,8 +22,8 @@ inputs:
     description: "Mention that requests a review from a pull request comment"
     default: "@greptile"
   status-context:
-    description: "Context of the commit status"
-    default: "greptile"
+    description: "Name of the commit status"
+    default: "Greptile Review"
   timeout-minutes:
     description: "How long to wait for Greptile before reporting the review as skipped"
     default: "20"
