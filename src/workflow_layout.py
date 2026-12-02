@@ -104,6 +104,11 @@ PULL_REQUEST_CONCURRENCY = {
     "group": "${{ github.workflow_ref }}-${{ github.event.pull_request.number || github.sha }}",
     "cancel-in-progress": True,
 }
+ISSUE_TRIGGERS = {"issues", "issue_comment"}
+ISSUE_CONCURRENCY = {
+    "group": "${{ github.workflow_ref }}-${{ github.event.issue.number }}",
+    "cancel-in-progress": False,
+}
 SERIAL_CONCURRENCY = {
     "group": "${{ github.workflow_ref }}",
     "cancel-in-progress": False,
@@ -622,6 +627,8 @@ def expected_concurrency(workflow: object, path: str) -> dict[str, object] | Non
         return None
     if on & PULL_REQUEST_TRIGGERS:
         return PULL_REQUEST_CONCURRENCY
+    if on <= ISSUE_TRIGGERS:
+        return ISSUE_CONCURRENCY
     if Path(path).parent.parent.name == ".github" and publishes_versions(workflow):
         return QUEUED_CONCURRENCY
     return SERIAL_CONCURRENCY
