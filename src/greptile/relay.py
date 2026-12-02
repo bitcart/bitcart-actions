@@ -153,7 +153,7 @@ async def webhook(request: web.Request) -> web.Response:
     if not signature_valid(
         config.webhook_secret, body, request.headers.get("X-Forgejo-Signature", "")
     ):
-        log.warning("%s: invalid signature", delivery_id)
+        log.warning("Rejected a delivery with an invalid signature")
         return web.Response(status=401, text="invalid signature")
     handler = HANDLERS.get(request.headers.get("X-Forgejo-Event", ""))
     if handler is None:
@@ -163,9 +163,11 @@ async def webhook(request: web.Request) -> web.Response:
         repository = payload["repository"]
         forgejo = Forgejo(request.app[SESSION], config.api_url, repository["full_name"])
         outcome = await handler(Delivery(forgejo, config, repository, payload))
-    except (ForgejoError, ClientError, TimeoutError, KeyError, ValueError) as error:
+    except (ForgejoError, ClientError, TimeoutError, KeyError, ValueError):
         log.exception("Handling %s failed", delivery_id)
-        return web.Response(status=502, text=str(error))
+        return web.Response(
+            status=502, text="handling the delivery failed, see the relay log"
+        )
     log.info("%s: %s", delivery_id, outcome)
     return web.Response(text=outcome)
 
