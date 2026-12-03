@@ -60,7 +60,6 @@ SUBJECT_LIMIT = 40
 INSTRUCTIONS_LIMIT = 2000
 CONTEXT_LIMIT = 1000
 MORE_LINE_RESERVE = 16
-ANSWERED_LIMIT = 800
 ANSWERED_HEADER = (
     "Findings from earlier reviews that people already answered. Don't raise them again"
     " unless later changes make the answer wrong."
@@ -69,7 +68,7 @@ OPEN_HEADER = (
     "Findings from earlier reviews that are still open. Report each again if it still"
     " applies, and leave it out once the problem is gone."
 )
-REPLY_LIMIT = 240
+REPLY_LIMIT = 160
 SUPERSEDED_REPLY = (
     "A newer commit was pushed while Greptile was reviewing, so this review was dropped."
     " Ask again to review the new commit."
@@ -438,14 +437,25 @@ def build_instructions(
         if description:
             context += f"\nDescription:\n{description}"
         parts.append(truncate(context, CONTEXT_LIMIT))
-    answered = [t for t in threads if t.resolver != bot and t.discussed(bot)]
-    still_open = [t for t in threads if not t.resolved and not t.discussed(bot)]
-    for header, group, cap in (
-        (ANSWERED_HEADER, answered, ANSWERED_LIMIT),
-        (OPEN_HEADER, still_open, INSTRUCTIONS_LIMIT),
+    answered = sorted(
+        (t for t in threads if t.resolver != bot and t.discussed(bot)),
+        key=lambda thread: (not thread.replies, -thread.comment_id),
+    )
+    still_open = sorted(
+        (t for t in threads if not t.resolved and not t.discussed(bot)),
+        key=lambda thread: -thread.comment_id,
+    )
+    room = INSTRUCTIONS_LIMIT - len("\n\n".join([*parts, ""]))
+    open_section, open_entries = thread_section(OPEN_HEADER, still_open, bot, room)
+    if open_entries:
+        room -= len(open_section) + len("\n\n")
+    answered_section, answered_entries = thread_section(
+        ANSWERED_HEADER, answered, bot, room
+    )
+    for section, included in (
+        (answered_section, answered_entries),
+        (open_section, open_entries),
     ):
-        room = INSTRUCTIONS_LIMIT - len("\n\n".join([*parts, ""]))
-        section, included = thread_section(header, group, bot, min(cap, room))
         if included:
             parts.append(section)
             entries |= included
@@ -772,10 +782,15 @@ def shorten(text: str, limit: int) -> str:
     return truncate(" ".join(text.split()), limit)
 
 
+def sentence(text: str) -> str:
+    return text if text.endswith((".", "!", "?", "…")) else f"{text}."
+
+
 def thread_entry(thread: Thread, bot: str) -> str:
-    parts = [f"- {thread.path}: {thread.title}."]
+    short_path = "/".join(thread.path.split("/")[-2:])
+    parts = [f"- {short_path}: {thread.title}."]
     parts += [
-        f"@{reply.author}: {shorten(reply.body, REPLY_LIMIT)}"
+        f"@{reply.author}: {sentence(shorten(reply.body, REPLY_LIMIT))}"
         for reply in thread.replies
     ]
     if person := thread.person_resolver(bot):
@@ -1129,7 +1144,14 @@ async def review_and_publish(
     tier = f"{str(result.get('effort') or 'base').capitalize()} review"
     confidence = result.get("confidence")
     required = required_confidence(config)
-    if required is not None and confidence is not None and confidence < required:
+    settled = bool(findings) and all(f.fingerprint in resolved for f in findings)
+    below = required is not None and confidence is not None and confidence < required
+    if below and settled:
+        await status.set(
+            "success",
+            f"{tier}: Confidence {confidence}/5, every finding resolved in discussion",
+        )
+    elif below:
         await status.set(
             "failure",
             f"{tier}: Confidence {confidence}/5, below your required {required}/5",
