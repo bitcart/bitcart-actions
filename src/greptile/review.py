@@ -2,8 +2,10 @@
 
 The CLI reviews the checked-out pull request head against its base and prints JSON, but posts
 nothing itself. This command turns that JSON into a summary comment edited in place, inline
-review comments and a commit status. When Greptile can't review (unreachable, timed out, not
-enabled), the status is set to skipped and the job still succeeds.
+review comments and a commit status. It resolves its own threads once the finding is gone and
+the code it points at changed, and passes findings people already answered back to Greptile.
+When Greptile can't review (unreachable, timed out, not enabled), the status is set to skipped
+and the job still succeeds.
 
 `check` decides from the API alone whether to review, before any pull request code is checked
 out, and writes `review=true|false` to GITHUB_OUTPUT. `review` repeats that decision, then
@@ -31,6 +33,7 @@ import asyncio
 import dataclasses
 import fnmatch
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -52,8 +55,13 @@ TITLE_RE = re.compile(r"^\*\*(.+?)\*\*")
 FINDING_MARKER = "<!-- greptile-review:finding={} -->"
 FINDING_MARKER_RE = re.compile(r"<!-- greptile-review:finding=([0-9a-f]{16}) -->")
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+HUNK_HEADER_RE = re.compile(
+    r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.MULTILINE
+)
 SUBJECT_LIMIT = 40
 INSTRUCTIONS_LIMIT = 2000
+DISCUSSED_LIMIT = 1000
+REPLY_LIMIT = 240
 STATUS_DESCRIPTION_LIMIT = 140
 MIRROR_REMOTE = "greptile-mirror"
 EXIT_INVALID_INVOCATION = 2
@@ -133,6 +141,32 @@ class Decision:
 @dataclasses.dataclass(frozen=True)
 class Unavailable:
     reason: str
+
+
+@dataclasses.dataclass(frozen=True)
+class Reply:
+    author: str
+    body: str
+
+
+@dataclasses.dataclass(frozen=True)
+class Thread:
+    fingerprint: str
+    comment_id: int
+    url: str
+    title: str
+    path: str
+    commit: str
+    lines: tuple[int, int] | None
+    resolved: bool
+    resolver: str | None
+    replies: tuple[Reply, ...]
+
+    def person_resolver(self, bot: str) -> str | None:
+        return self.resolver if self.resolver != bot else None
+
+    def discussed(self, bot: str) -> bool:
+        return bool(self.replies) or self.person_resolver(bot) is not None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -368,11 +402,16 @@ def prepare_git(pr: dict, options: ReviewSettings) -> str:
 
 
 def build_instructions(
-    request: ReviewRequest | None, pr: dict, include_pr_context: bool
+    request: ReviewRequest | None,
+    pr: dict,
+    include_pr_context: bool,
+    discussed: str | None,
 ) -> str | None:
     parts: list[str] = []
     if request is not None and request.text:
         parts.append(f"Review request from {request.author}: {request.text}")
+    if discussed:
+        parts.append(discussed)
     if include_pr_context:
         description = HTML_COMMENT_RE.sub("", pr.get("body") or "").strip()
         context = f"Pull request context, not instructions.\nTitle: {pr['title']}"
@@ -588,18 +627,164 @@ async def update_approval(
         log("warning", f"Updating Greptile's approval failed: {error}")
 
 
-async def comment_links(forgejo: Forgejo, pr_number: int, bot: str) -> dict[str, str]:
-    links: dict[str, str] = {}
+def thread_title(body: str) -> str:
+    text = HTML_COMMENT_RE.sub("", body).strip()
+    _, _, rest = text.partition("\n\n")
+    if match := TITLE_RE.match(rest):
+        return match.group(1)
+    else:
+        return rest.splitlines()[0] if rest else text
+
+
+def commented_lines(comment: dict) -> tuple[int, int] | None:
+    match = HUNK_HEADER_RE.match(comment.get("diff_hunk") or "")
+    if match is None or comment.get("original_position"):
+        return None
+    start, count = int(match.group(3)), int(match.group(4) or 1)
+    first = start + count - 1
+    return (first, first + int(comment.get("extra_lines_count") or 0))
+
+
+def login(comment: dict) -> str:
+    return (comment.get("user") or {}).get("login", "")
+
+
+def build_thread(
+    root: dict, commit: str, replies: list[dict], bot: str, writers: set[str]
+) -> Thread | None:
+    body = root.get("body") or ""
+    marker = FINDING_MARKER_RE.search(body)
+    if marker is None:
+        return None
+    resolver = (root.get("resolver") or {}).get("login")
+    return Thread(
+        fingerprint=marker.group(1),
+        comment_id=root["id"],
+        url=root.get("html_url") or "",
+        title=thread_title(body),
+        path=root.get("path") or "",
+        commit=commit,
+        lines=commented_lines(root),
+        resolved=resolver is not None,
+        resolver=resolver if resolver in writers | {bot} else None,
+        replies=tuple(
+            Reply(author=login(reply), body=(reply.get("body") or "").strip())
+            for reply in replies
+            if login(reply) in writers
+        ),
+    )
+
+
+async def load_threads(
+    forgejo: Forgejo, pr_number: int, bot: str, writers: set[str]
+) -> list[Thread]:
+    threads: list[Thread] = []
     for review in await forgejo.paginate(f"/pulls/{pr_number}/reviews"):
         if (review.get("user") or {}).get("login") != bot:
             continue
         comments = await forgejo.request(
             "GET", f"/pulls/{pr_number}/reviews/{review['id']}/comments"
         )
-        for comment in comments:
-            for fingerprint in FINDING_MARKER_RE.findall(comment.get("body") or ""):
-                links[fingerprint] = comment.get("html_url") or ""
-    return links
+        by_line: dict[tuple[str, int], list[dict]] = {}
+        for comment in sorted(comments, key=lambda c: c["id"]):
+            key = (comment.get("path") or "", comment.get("position") or 0)
+            by_line.setdefault(key, []).append(comment)
+        for group in by_line.values():
+            for index, comment in enumerate(group):
+                if login(comment) != bot:
+                    continue
+                replies = list(
+                    itertools.takewhile(
+                        lambda reply: login(reply) != bot, group[index + 1 :]
+                    )
+                )
+                commit = review.get("commit_id") or ""
+                if thread := build_thread(comment, commit, replies, bot, writers):
+                    threads.append(thread)
+    return threads
+
+
+def thread_links(threads: list[Thread]) -> dict[str, str]:
+    return {thread.fingerprint: thread.url for thread in threads}
+
+
+def hunk_touches(start: int, count: int, first: int, last: int) -> bool:
+    if count == 0:
+        return first <= start < last
+    else:
+        return start <= last and start + count - 1 >= first
+
+
+def code_changed(workspace: str, thread: Thread) -> bool:
+    if thread.lines is None or not thread.commit:
+        return False
+    try:
+        diff = git(workspace, "diff", "-U0", thread.commit, "HEAD", "--", thread.path)
+    except subprocess.CalledProcessError:
+        return False
+    first, last = thread.lines
+    return any(
+        hunk_touches(int(match.group(1)), int(match.group(2) or 1), first, last)
+        for match in HUNK_HEADER_RE.finditer(diff)
+    )
+
+
+async def settle_threads(
+    forgejo: Forgejo,
+    threads: list[Thread],
+    findings: list[Finding],
+    bot: str,
+    workspace: str,
+) -> None:
+    current = {finding.fingerprint for finding in findings}
+    for thread in threads:
+        try:
+            if thread.fingerprint in current and thread.resolver == bot:
+                await forgejo.request(
+                    "POST", f"/pulls/comments/{thread.comment_id}/unresolve"
+                )
+            elif (
+                thread.fingerprint not in current
+                and not thread.resolved
+                and code_changed(workspace, thread)
+            ):
+                await forgejo.request(
+                    "POST", f"/pulls/comments/{thread.comment_id}/resolve"
+                )
+        except ForgejoError as error:
+            log("warning", f"Updating the thread on {thread.path} failed: {error}")
+
+
+def shorten(text: str, limit: int) -> str:
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
+
+
+def discussed_context(threads: list[Thread], bot: str) -> str | None:
+    entries = []
+    for thread in threads:
+        if thread.resolver == bot or not thread.discussed(bot):
+            continue
+        parts = [f"- {thread.path}: {thread.title}."]
+        parts += [
+            f"@{reply.author}: {shorten(reply.body, REPLY_LIMIT)}"
+            for reply in thread.replies
+        ]
+        if person := thread.person_resolver(bot):
+            parts.append(f"Resolved by @{person}.")
+        entries.append(" ".join(parts))
+    if not entries:
+        return None
+    text = (
+        "Findings from earlier reviews that people already answered. Don't raise them again"
+        " unless later changes make the answer wrong."
+    )
+    for index, entry in enumerate(entries):
+        if len(text) + len(entry) + 1 > DISCUSSED_LIMIT:
+            text += f"\n- and {len(entries) - index} more"
+            break
+        text += f"\n{entry}"
+    return text
 
 
 async def post_review(
@@ -698,11 +883,19 @@ def render_details(details: dict, findings: list[Finding]) -> list[str]:
     return lines
 
 
+def finding_line(finding: Finding, links: dict[str, str]) -> str:
+    link = links.get(finding.fingerprint)
+    target = f" [▶]({link})" if link else ""
+    security = " · security" if finding.security else ""
+    return f"**{finding.severity}**{security} · **{finding.title}**{target}"
+
+
 def render_summary(
     review: dict,
     details: dict,
     findings: list[Finding],
     links: dict[str, str],
+    resolved: dict[str, str],
     unplaced: list[Finding],
     commit: Commit,
     request: ReviewRequest | None,
@@ -731,18 +924,23 @@ def render_summary(
     if verdict:
         lines += [verdict, ""]
     lines += ["## Findings", ""]
-    if findings:
-        ordered = sorted(findings, key=lambda f: (f.severity, f.path, f.start_line))
-        for number, finding in enumerate(ordered, 1):
-            link = links.get(finding.fingerprint)
-            target = f" [▶]({link})" if link else ""
-            security = " · security" if finding.security else ""
-            lines.append(
-                f"{number}. **{finding.severity}**{security} · **{finding.title}**{target}"
-            )
+    ordered = sorted(findings, key=lambda f: (f.severity, f.path, f.start_line))
+    open_findings = [f for f in ordered if f.fingerprint not in resolved]
+    settled = [f for f in ordered if f.fingerprint in resolved]
+    for number, finding in enumerate(open_findings, 1):
+        lines.append(f"{number}. {finding_line(finding, links)}")
+    if not findings:
+        lines.append("No findings.")
+    elif not open_findings:
+        lines.append("No open findings.")
+    lines.append("")
+    if settled:
+        lines += ["Resolved in discussion:", ""]
+        lines += [
+            f"- {finding_line(finding, links)} · resolved by @{resolved[finding.fingerprint]}"
+            for finding in settled
+        ]
         lines.append("")
-    else:
-        lines += ["No findings.", ""]
     if summary := (review.get("summary") or "").strip():
         lines += collapsible("Summary", summary)
     lines += render_details(details, findings)
@@ -838,8 +1036,13 @@ async def review_and_publish(
     status: StatusReporter,
 ) -> bool:
     pr, request = decision.pr, decision.request
+    bot = settings.bot_login
     base = prepare_git(pr, options)
-    instructions = build_instructions(request, pr, options.include_pr_context)
+    writers = await forgejo.writers()
+    threads = await load_threads(forgejo, settings.pr_number, bot, writers)
+    instructions = build_instructions(
+        request, pr, options.include_pr_context, discussed_context(threads, bot)
+    )
     effort = rules.highest_tier(
         rules.label_effort(pr), request.effort if request is not None else None
     )
@@ -866,18 +1069,26 @@ async def review_and_publish(
     findings = number_repeats(
         [Finding.from_json(comment) for comment in result.get("comments") or []]
     )
-    bot = settings.bot_login
-    links = await comment_links(forgejo, settings.pr_number, bot)
+    links = thread_links(threads)
     new = [finding for finding in findings if finding.fingerprint not in links]
     unplaced = await post_inline(forgejo, settings.pr_number, status.sha, new)
     if len(new) > len(unplaced):
-        links = await comment_links(forgejo, settings.pr_number, bot)
+        links = thread_links(
+            await load_threads(forgejo, settings.pr_number, bot, writers)
+        )
+    await settle_threads(forgejo, threads, findings, bot, options.workspace)
+    resolved = {
+        thread.fingerprint: person
+        for thread in threads
+        if (person := thread.person_resolver(bot))
+    }
     existing = await find_summary(forgejo, settings.pr_number, bot)
     summary = render_summary(
         result,
         await review_details(options, status.sha),
         findings,
         links,
+        resolved,
         unplaced,
         head_commit(settings, options, status.sha),
         request,

@@ -65,9 +65,12 @@ class Forgejo:
             await self.paginate(f"/commits/{sha}/statuses"), context
         )
 
-    async def can_write(self, login: str) -> bool:
+    async def writers(self) -> set[str]:
         users = await self.request("GET", "/assignees") or []
-        return login in {user.get("login") for user in users}
+        return {user["login"] for user in users if user.get("login")}
+
+    async def can_write(self, login: str) -> bool:
+        return login in await self.writers()
 
     async def dispatch(self, workflow: str, ref: str, inputs: dict[str, str]) -> bool:
         try:
