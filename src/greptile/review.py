@@ -3,7 +3,8 @@
 The CLI reviews the checked-out pull request head against its base and prints JSON, but posts
 nothing itself. This command turns that JSON into a summary comment edited in place, inline
 review comments and a commit status. Its earlier findings go back to Greptile with each review,
-and a thread is resolved once a full review no longer reports its finding.
+and a thread is resolved once a full review no longer reports its finding. A finding that comes
+back after the bot resolved its thread gets a new comment.
 When Greptile can't review (unreachable, timed out, not enabled), the status is set to skipped
 and the job still succeeds.
 
@@ -69,6 +70,10 @@ OPEN_HEADER = (
     " applies, and leave it out once the problem is gone."
 )
 REPLY_LIMIT = 240
+SUPERSEDED_REPLY = (
+    "A newer commit was pushed while Greptile was reviewing, so this review was dropped."
+    " Ask again to review the new commit."
+)
 STATUS_DESCRIPTION_LIMIT = 140
 MIRROR_REMOTE = "greptile-mirror"
 EXIT_INVALID_INVOCATION = 2
@@ -721,8 +726,23 @@ async def load_threads(
     return threads
 
 
-def thread_links(threads: list[Thread]) -> dict[str, str]:
-    return {thread.fingerprint: thread.url for thread in threads}
+def thread_links(threads: list[Thread], bot: str) -> dict[str, str]:
+    ordered = sorted(
+        threads, key=lambda thread: (thread.resolver != bot, thread.comment_id)
+    )
+    return {thread.fingerprint: thread.url for thread in ordered}
+
+
+async def newer_head(forgejo: Forgejo, pr_number: int, sha: str) -> str | None:
+    head = (await forgejo.request("GET", f"/pulls/{pr_number}"))["head"]["sha"]
+    return head if head != sha else None
+
+
+def findings_to_post(
+    findings: list[Finding], threads: list[Thread], bot: str
+) -> list[Finding]:
+    posted = {thread.fingerprint for thread in threads if thread.resolver != bot}
+    return [finding for finding in findings if finding.fingerprint not in posted]
 
 
 async def settle_threads(
@@ -734,17 +754,18 @@ async def settle_threads(
 ) -> None:
     current = {finding.fingerprint for finding in findings}
     for thread in threads:
+        if (
+            thread.resolved
+            or thread.fingerprint in current
+            or thread.comment_id not in rechecked
+        ):
+            continue
         try:
-            if thread.fingerprint in current and thread.resolver == bot:
-                await forgejo.request(
-                    "POST", f"/pulls/comments/{thread.comment_id}/unresolve"
-                )
-            elif thread.fingerprint not in current and thread.comment_id in rechecked:
-                await forgejo.request(
-                    "POST", f"/pulls/comments/{thread.comment_id}/resolve"
-                )
+            await forgejo.request(
+                "POST", f"/pulls/comments/{thread.comment_id}/resolve"
+            )
         except ForgejoError as error:
-            log("warning", f"Updating the thread on {thread.path} failed: {error}")
+            log("warning", f"Resolving the thread on {thread.path} failed: {error}")
 
 
 def shorten(text: str, limit: int) -> str:
@@ -1059,12 +1080,25 @@ async def review_and_publish(
     findings = number_repeats(
         [Finding.from_json(comment) for comment in result.get("comments") or []]
     )
-    links = thread_links(threads)
-    new = [finding for finding in findings if finding.fingerprint not in links]
+    if newer := await newer_head(forgejo, settings.pr_number, status.sha):
+        log("notice", f"{newer} was pushed during the review, not publishing it")
+        if request is not None:
+            await forgejo.request(
+                "POST",
+                f"/issues/{settings.pr_number}/comments",
+                {"body": f"@{request.author} {SUPERSEDED_REPLY}"},
+            )
+        await status.set(
+            "skipped", f"Superseded by {newer[:8]}, pushed during the review"
+        )
+        return False
+    threads = await load_threads(forgejo, settings.pr_number, bot, writers)
+    links = thread_links(threads, bot)
+    new = findings_to_post(findings, threads, bot)
     unplaced = await post_inline(forgejo, settings.pr_number, status.sha, new)
     if len(new) > len(unplaced):
         links = thread_links(
-            await load_threads(forgejo, settings.pr_number, bot, writers)
+            await load_threads(forgejo, settings.pr_number, bot, writers), bot
         )
     focused = request is not None and bool(request.text)
     rechecked = frozenset() if focused else instructions.rechecked
