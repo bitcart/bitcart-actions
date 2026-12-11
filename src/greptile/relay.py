@@ -12,6 +12,8 @@ Environment:
     STATUS_CONTEXT   - commit status context the review sets
     REVIEW_WORKFLOW  - workflow file dispatched for pull request events
     MENTION_WORKFLOW - workflow file dispatched for mentions
+    EXCLUDE_AUTHORS  - space-separated logins, `*` matching any characters, whose pull requests
+                       are reviewed only on a mention
     PORT             - port to listen on, 8080 by default
 """
 
@@ -44,6 +46,7 @@ class Config:
     status_context: str
     review_workflow: str
     mention_workflow: str
+    exclude_authors: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -57,6 +60,7 @@ class Config:
             status_context=env["STATUS_CONTEXT"],
             review_workflow=env["REVIEW_WORKFLOW"],
             mention_workflow=env["MENTION_WORKFLOW"],
+            exclude_authors=tuple(env.get("EXCLUDE_AUTHORS", "").split()),
         )
 
 
@@ -93,6 +97,8 @@ async def handle_pull_request(delivery: Delivery) -> str:
         pr, delivery.repository["full_name"], requested=False
     ):
         return f"ignored: {reason}"
+    elif author := rules.excluded_author(pr, config.exclude_authors):
+        return f"ignored a pull request by excluded author {author}"
     elif (
         action == "edited"
         and await forgejo.latest_status(pr["head"]["sha"], config.status_context)

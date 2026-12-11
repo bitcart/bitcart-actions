@@ -55,6 +55,18 @@ def skip_reason(pr: dict, repository: str, requested: bool) -> str | None:
         return None
 
 
+def author_pattern(pattern: str) -> re.Pattern[str]:
+    return re.compile(".*".join(map(re.escape, pattern.split("*"))), re.IGNORECASE)
+
+
+def excluded_author(pr: dict, patterns: tuple[str, ...]) -> str | None:
+    author = (pr.get("user") or {}).get("login", "")
+    if any(author_pattern(pattern).fullmatch(author) for pattern in patterns):
+        return author
+    else:
+        return None
+
+
 def latest_state(statuses: list[dict], context: str) -> str | None:
     matching = [status for status in statuses if status.get("context") == context]
     return (
