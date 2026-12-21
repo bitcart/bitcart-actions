@@ -32,7 +32,7 @@ jobs:
       - name: Install dependencies
         env:
           # renovate: datasource=pypi depName=coverage
-          COVERAGE_VERSION: "7.17.0"
+          COVERAGE_VERSION: "7.18.0"
         run: uv pip install "coverage==$COVERAGE_VERSION"
 
       - name: Download all coverage data artifacts
@@ -76,7 +76,7 @@ jobs:
 
       - name: Display test results
         if: ${{ !cancelled() }}
-        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
+        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3.3.1
         with:
           name: Test Results (${{ inputs.runs-on }})
           path: combined-coverage/*-junit.xml
