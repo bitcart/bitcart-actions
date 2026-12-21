@@ -94,7 +94,7 @@ runs:
         WORKSPACE: ${{ github.workspace }}
         GREPTILE_API_KEY: ${{ inputs.greptile-api-key }}
         # renovate: datasource=npm depName=greptile
-        GREPTILE_VERSION: "3.8.0"
+        GREPTILE_VERSION: "3.9.0"
         MIRROR_URL: ${{ inputs.mirror-url }}
         RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_number }}
         REVIEW_TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
